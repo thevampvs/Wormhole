@@ -44,6 +44,7 @@ fn main() {
     let token = config::load_or_create_token();
 
     let (ws_tx, _) = broadcast::channel::<String>(32);
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let audio = AudioController::new(Arc::clone(&ws_clients), ws_tx.clone());
     let media = MediaController::new(Arc::clone(&ws_clients), ws_tx.clone());
@@ -64,13 +65,14 @@ fn main() {
         timer: Arc::clone(&timer),
         ws_clients: Arc::clone(&ws_clients),
         ws_tx: ws_tx.clone(),
+        shutdown_rx: shutdown_watch_rx,
         tray_notify,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_state = state.clone();
 
-    let server_thread = thread::Builder::new()
+    let _server_thread = thread::Builder::new()
         .name("wormhole-server".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -123,8 +125,10 @@ fn main() {
 
     tray::run_tray_loop(state, hwnd_slot);
 
+    let _ = shutdown_watch_tx.send(true);
     let _ = shutdown_tx.send(());
     media.shutdown();
     audio.shutdown();
-    let _ = server_thread.join();
+    std::thread::sleep(Duration::from_millis(250));
+    std::process::exit(0);
 }

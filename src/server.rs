@@ -34,6 +34,7 @@ pub struct AppState {
     pub timer: Arc<ShutdownTimer>,
     pub ws_clients: Arc<AtomicUsize>,
     pub ws_tx: broadcast::Sender<String>,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
     pub tray_notify: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -381,6 +382,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     (state.tray_notify)();
 
     let mut rx = state.ws_tx.subscribe();
+    let mut shutdown = state.shutdown_rx.clone();
     let audio = state.audio.current();
     let media = state.media.current();
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
@@ -463,6 +465,12 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     if socket.send(Message::Text(payload.into())).await.is_err() {
                         break;
                     }
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
                 }
             }
         }

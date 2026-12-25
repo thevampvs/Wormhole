@@ -1,10 +1,12 @@
 package com.thevampvs.wormhole;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -38,6 +40,7 @@ public class MainActivity extends Activity {
     private static final String PREFS = "wormhole_prefs";
     private static final String KEY_URL = "last_url";
     private static final int REQ_FILE_CHOOSER = 1001;
+    private static final int REQ_CAMERA = 1002;
 
     private FrameLayout root;
     private WebView webView;
@@ -272,11 +275,35 @@ public class MainActivity extends Activity {
     }
 
     private void launchQrScanner() {
-        IntentIntegrator integrator = new IntentIntegrator(this);
-        integrator.setPrompt("Наведите камеру на QR-код Wormhole на ПК");
-        integrator.setBeepEnabled(false);
-        integrator.setOrientationLocked(false);
-        integrator.initiateScan();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        startZxingScanner();
+    }
+
+    private void startZxingScanner() {
+        try {
+            IntentIntegrator integrator = new IntentIntegrator(this);
+            integrator.setPrompt("Наведите камеру на QR-код Wormhole на ПК");
+            integrator.setBeepEnabled(false);
+            integrator.setOrientationLocked(true);
+            integrator.initiateScan();
+        } catch (Throwable t) {
+            Toast.makeText(this, "Ошибка сканера QR: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startZxingScanner();
+            } else {
+                Toast.makeText(this, "Разрешите доступ к камере для сканирования QR-кода", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     @Override

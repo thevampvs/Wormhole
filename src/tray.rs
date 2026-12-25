@@ -18,10 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-    WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
+    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 use crate::config;
@@ -35,6 +35,7 @@ const WM_TRAY: u32 = WM_USER + 1;
 const IDM_SHOW_QR: usize = 1001;
 const IDM_OPEN_BROWSER: usize = 1002;
 const IDM_COPY_LINK: usize = 1003;
+const IDM_COPY_TOKEN: usize = 1008;
 const IDM_ROTATE_TOKEN: usize = 1004;
 const IDM_OPEN_DOWNLOADS: usize = 1005;
 const IDM_AUTOSTART: usize = 1006;
@@ -98,14 +99,14 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
         RegisterClassW(&wc);
 
         let hwnd = CreateWindowExW(
-            Default::default(),
+            WS_EX_TOOLWINDOW,
             CLASS_NAME,
             w!("Wormhole — Wi-Fi пульт"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             400,
-            475,
+            510,
             HWND::default(),
             None,
             hinst,
@@ -161,6 +162,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW_QR, w!("Показать QR-код"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_BROWSER, w!("Открыть в браузере"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_LINK, w!("Копировать ссылку"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_TOKEN, w!("Копировать токен"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_ROTATE_TOKEN, w!("Обновить токен"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DOWNLOADS, w!("Открыть Downloads"));
@@ -171,12 +173,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
         w!("Автозапуск с Windows"),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Выход"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Закрыть Wormhole"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
@@ -210,11 +213,16 @@ unsafe fn paint_qr_window(hwnd: HWND) {
     FillRect(hdc, &client, bg_brush);
     let _ = DeleteObject(bg_brush);
 
-    let (qr_url, base_url, clients) = TRAY_STATE.with(|s| {
+    let (qr_url, base_url, token, clients) = TRAY_STATE.with(|s| {
         if let Some(ref st) = *s.borrow() {
-            (st.current_qr_url(), st.current_base_url(), st.connected_clients())
+            (
+                st.current_qr_url(),
+                st.current_base_url(),
+                st.current_token(),
+                st.connected_clients(),
+            )
         } else {
-            (String::new(), String::new(), 0)
+            (String::new(), String::new(), String::new(), 0)
         }
     });
 
@@ -287,13 +295,26 @@ unsafe fn paint_qr_window(hwnd: HWND) {
         DrawTextW(hdc, &mut url_w, &mut url_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         let sub_font = make_font(14, 400);
+        let tok_font = make_font(15, 600);
+        SelectObject(hdc, tok_font);
+        SetTextColor(hdc, COLORREF(0x00F8_BD38)); // #38BDF8 in BGR
+        let mut tok_rect = RECT {
+            left: 12,
+            top: info_top + 28,
+            right: client.right - 12,
+            bottom: info_top + 52,
+        };
+        let tok_text = format!("Токен: {token}");
+        let mut tok_w: Vec<u16> = tok_text.encode_utf16().collect();
+        DrawTextW(hdc, &mut tok_w, &mut tok_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
         SelectObject(hdc, sub_font);
         SetTextColor(hdc, COLORREF(0x00B8_B0A8));
         let mut status_rect = RECT {
             left: 12,
-            top: info_top + 28,
+            top: info_top + 54,
             right: client.right - 12,
-            bottom: info_top + 50,
+            bottom: info_top + 76,
         };
         let status_text = format!("Подключено устройств: {clients}");
         let mut status_w: Vec<u16> = status_text.encode_utf16().collect();
@@ -301,13 +322,14 @@ unsafe fn paint_qr_window(hwnd: HWND) {
 
         let mut hint_rect = RECT {
             left: 12,
-            top: info_top + 52,
+            top: info_top + 78,
             right: client.right - 12,
-            bottom: info_top + 74,
+            bottom: info_top + 100,
         };
-        let mut hint_w: Vec<u16> = "Отсканируйте камерой телефона (один Wi-Fi)".encode_utf16().collect();
+        let mut hint_w: Vec<u16> = "Отсканируйте QR-код на телефоне (один Wi-Fi)".encode_utf16().collect();
         DrawTextW(hdc, &mut hint_w, &mut hint_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+        let _ = DeleteObject(tok_font);
         let _ = DeleteObject(url_font);
         let _ = DeleteObject(sub_font);
     }
@@ -361,6 +383,12 @@ unsafe extern "system" fn wnd_proc(
                     });
                     let _ = system::set_clipboard_text(&url);
                 }
+                IDM_COPY_TOKEN => {
+                    let tok = TRAY_STATE.with(|s| {
+                        s.borrow().as_ref().map(|st| st.current_token()).unwrap_or_default()
+                    });
+                    let _ = system::set_clipboard_text(&tok);
+                }
                 IDM_ROTATE_TOKEN => {
                     TRAY_STATE.with(|s| {
                         if let Some(ref st) = *s.borrow() {
@@ -385,6 +413,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PAINT => {
             paint_qr_window(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
