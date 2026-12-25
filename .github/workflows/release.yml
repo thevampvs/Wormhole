@@ -24,10 +24,31 @@ jobs:
 
       - name: Setup MinGW toolchain on PATH
         run: |
-          if (Test-Path "C:\msys64\mingw64\bin") {
-            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          } else {
-            throw "MinGW directory C:\msys64\mingw64\bin not found"
+          if ((Get-Command windres -ErrorAction SilentlyContinue) -and (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            Write-Host "MinGW already on PATH"
+            exit 0
+          }
+          $candidates = @(
+            "C:\ProgramData\mingw64\mingw64\bin",
+            "C:\mingw64\bin",
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          if (-not $found) {
+            Write-Host "MinGW not found in standard paths; installing via Chocolatey..."
+            choco install mingw -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install mingw failed with exit code $LASTEXITCODE"
+            }
+            $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          }
+          if ($found) {
+            Write-Host "Using MinGW from: $found"
+            $found | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$found;$env:PATH"
+          } elseif (-not (Get-Command windres -ErrorAction SilentlyContinue)) {
+            throw "MinGW (windres.exe) could not be located even after installation"
           }
 
       - name: Verify gcc and windres
