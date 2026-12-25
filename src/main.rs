@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod input;
+mod media;
 mod server;
 mod system;
 mod tray;
@@ -20,6 +21,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use audio::AudioController;
+use media::MediaController;
 use server::AppState;
 use system::ShutdownTimer;
 
@@ -44,6 +46,7 @@ fn main() {
     let (ws_tx, _) = broadcast::channel::<String>(32);
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let audio = AudioController::new(Arc::clone(&ws_clients), ws_tx.clone());
+    let media = MediaController::new(Arc::clone(&ws_clients), ws_tx.clone());
     let timer = Arc::new(ShutdownTimer::new());
 
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
@@ -57,6 +60,7 @@ fn main() {
         lan_url: Arc::new(RwLock::new(lan_url)),
         port,
         audio: audio.clone(),
+        media: media.clone(),
         timer: Arc::clone(&timer),
         ws_clients: Arc::clone(&ws_clients),
         ws_tx: ws_tx.clone(),
@@ -120,6 +124,7 @@ fn main() {
     tray::run_tray_loop(state, hwnd_slot);
 
     let _ = shutdown_tx.send(());
+    media.shutdown();
     audio.shutdown();
     let _ = server_thread.join();
 }

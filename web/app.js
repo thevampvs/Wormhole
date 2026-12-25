@@ -29,6 +29,15 @@
   const statusDot = $('statusDot');
   const statusText = $('statusText');
   const hostName = $('hostName');
+  const qrSwitchBtn = $('qrSwitchBtn');
+  const npArt = $('npArt');
+  const npCover = $('npCover');
+  const npPlaceholder = $('npPlaceholder');
+  const npTitle = $('npTitle');
+  const npArtist = $('npArtist');
+  const npState = $('npState');
+  const playPauseBtn = $('playPauseBtn');
+  const playIconPath = $('playIconPath');
   const volSlider = $('volSlider');
   const volValue = $('volValue');
   const muteBtn = $('muteBtn');
@@ -37,6 +46,63 @@
   const tokenInput = $('tokenInput');
   const shutdownModal = $('shutdownModal');
   const toastEl = $('toast');
+
+  const ICON_PLAY = 'M8 5v14l11-7z';
+  const ICON_PAUSE = 'M6 5h4v14H6zm8 0h4v14h-4z';
+  let currentCoverId = 0;
+
+  if (window.WormholeApp && typeof window.WormholeApp.openQrScanner === 'function') {
+    qrSwitchBtn.classList.remove('hidden');
+    qrSwitchBtn.addEventListener('click', () => {
+      vibe(10);
+      window.WormholeApp.openQrScanner();
+    });
+  }
+
+  npCover.addEventListener('error', () => {
+    npCover.classList.add('hidden');
+    npPlaceholder.classList.remove('hidden');
+  });
+
+  function updateMediaUI(media) {
+    if (!media) return;
+    const title = (media.title || '').trim();
+    const artist = (media.artist || '').trim();
+    const status = media.status || 'stopped';
+    const isPlaying = status === 'playing';
+    const coverId = media.cover || 0;
+
+    npTitle.textContent = title || 'Нет активного медиа';
+    npArtist.textContent = artist || (title ? ' ' : 'Запустите музыку или видео на ПК');
+
+    if (isPlaying) {
+      npState.textContent = '● Играет';
+      npState.className = 'np-state';
+    } else if (status === 'paused') {
+      npState.textContent = 'На паузе';
+      npState.className = 'np-state paused';
+    } else {
+      npState.textContent = '';
+      npState.className = 'np-state paused';
+    }
+
+    playIconPath.setAttribute('d', isPlaying ? ICON_PAUSE : ICON_PLAY);
+    playPauseBtn.classList.toggle('playing', isPlaying);
+    npArt.classList.toggle('playing', isPlaying);
+
+    if (coverId !== currentCoverId) {
+      currentCoverId = coverId;
+      if (coverId > 0) {
+        npCover.src = `/api/media/cover?v=${coverId}&t=${encodeURIComponent(token)}`;
+        npCover.classList.remove('hidden');
+        npPlaceholder.classList.add('hidden');
+      } else {
+        npCover.removeAttribute('src');
+        npCover.classList.add('hidden');
+        npPlaceholder.classList.remove('hidden');
+      }
+    }
+  }
 
   function toast(msg) {
     toastEl.textContent = msg;
@@ -130,10 +196,13 @@
           if (msg.host) hostName.textContent = msg.host;
           updateVolumeUI(msg.vol, msg.mute);
           updateTimerUI(msg.rem);
+          if (msg.media) updateMediaUI(msg.media);
         } else if (msg.t === 'vol') {
           updateVolumeUI(msg.v, msg.m);
         } else if (msg.t === 'tmr') {
           updateTimerUI(msg.r);
+        } else if (msg.t === 'media') {
+          updateMediaUI(msg);
         }
       } catch { /* ignore */ }
     };

@@ -17,6 +17,7 @@ use tokio::sync::broadcast;
 use crate::audio::AudioController;
 use crate::config;
 use crate::input;
+use crate::media::{MediaController, MediaInfo};
 use crate::system::{self, ShutdownTimer};
 
 #[derive(RustEmbed)]
@@ -29,6 +30,7 @@ pub struct AppState {
     pub lan_url: Arc<RwLock<String>>,
     pub port: u16,
     pub audio: AudioController,
+    pub media: MediaController,
     pub timer: Arc<ShutdownTimer>,
     pub ws_clients: Arc<AtomicUsize>,
     pub ws_tx: broadcast::Sender<String>,
@@ -68,6 +70,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/api/state", get(api_state))
+        .route("/api/media/cover", get(api_media_cover))
         .route("/api/clipboard", get(api_get_clipboard).post(api_set_clipboard))
         .route("/api/open-url", post(api_open_url))
         .route(
@@ -201,6 +204,7 @@ struct StateResponse {
     mute: bool,
     rem: u64,
     host: String,
+    media: MediaInfo,
 }
 
 async fn api_state(State(state): State<AppState>) -> Json<StateResponse> {
@@ -211,7 +215,25 @@ async fn api_state(State(state): State<AppState>) -> Json<StateResponse> {
         mute: audio.muted,
         rem: state.timer.remaining_secs(),
         host,
+        media: state.media.current(),
     })
+}
+
+async fn api_media_cover(State(state): State<AppState>) -> Response {
+    match state.media.cover_data() {
+        Some(data) => {
+            let mut headers = HeaderMap::new();
+            if let Ok(ct) = HeaderValue::from_str(&data.content_type) {
+                headers.insert(header::CONTENT_TYPE, ct);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            (StatusCode::OK, headers, data.bytes).into_response()
+        }
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -360,13 +382,15 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 
     let mut rx = state.ws_tx.subscribe();
     let audio = state.audio.current();
+    let media = state.media.current();
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
     let init = serde_json::json!({
         "t": "init",
         "vol": audio.volume,
         "mute": audio.muted,
         "rem": state.timer.remaining_secs(),
-        "host": host
+        "host": host,
+        "media": media
     })
     .to_string();
     let _ = socket.send(Message::Text(init.into())).await;

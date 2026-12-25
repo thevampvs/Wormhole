@@ -5,3 +5,7 @@
 Thumbs.db
 .vscode/
 SHA256SUMS.txt
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
