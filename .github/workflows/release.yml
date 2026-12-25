@@ -72,7 +72,8 @@ jobs:
 
       - name: Generate SHA256 checksum
         run: |
-          $hash = (Get-FileHash "target\release\wormhole.exe" -Algorithm SHA256).Hash.ToLower()
+          Copy-Item "target\release\wormhole.exe" "wormhole.exe" -Force
+          $hash = (Get-FileHash "wormhole.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  wormhole.exe" | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
           Get-Content "SHA256SUMS.txt"
 
@@ -81,7 +82,7 @@ jobs:
         with:
           name: wormhole-windows-x64
           path: |
-            target/release/wormhole.exe
+            wormhole.exe
             SHA256SUMS.txt
 
   build-android:
