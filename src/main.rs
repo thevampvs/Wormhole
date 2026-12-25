@@ -1,0 +1,125 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod config;
+mod input;
+mod server;
+mod system;
+mod tray;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, oneshot};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+use audio::AudioController;
+use server::AppState;
+use system::ShutdownTimer;
+
+fn main() {
+    // Single-instance guard
+    let _mutex = unsafe {
+        let h = CreateMutexW(None, false, w!("Local\\WormholeRemoteSingleton"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(existing) = FindWindowW(tray::CLASS_NAME, None) {
+                tray::show_existing_instance(existing);
+            }
+            return;
+        }
+        h
+    };
+
+    let port = config::port();
+    let lan_ip = config::detect_lan_ip();
+    let lan_url = format!("http://{lan_ip}:{port}");
+    let token = config::load_or_create_token();
+
+    let (ws_tx, _) = broadcast::channel::<String>(32);
+    let ws_clients = Arc::new(AtomicUsize::new(0));
+    let audio = AudioController::new(Arc::clone(&ws_clients), ws_tx.clone());
+    let timer = Arc::new(ShutdownTimer::new());
+
+    let hwnd_slot = Arc::new(AtomicIsize::new(0));
+    let hwnd_for_notify = Arc::clone(&hwnd_slot);
+    let tray_notify = Arc::new(move || {
+        tray::notify_repaint(hwnd_for_notify.load(Ordering::Acquire));
+    });
+
+    let state = AppState {
+        token: Arc::new(RwLock::new(token)),
+        lan_url: Arc::new(RwLock::new(lan_url)),
+        port,
+        audio: audio.clone(),
+        timer: Arc::clone(&timer),
+        ws_clients: Arc::clone(&ws_clients),
+        ws_tx: ws_tx.clone(),
+        tray_notify,
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_state = state.clone();
+
+    let server_thread = thread::Builder::new()
+        .name("wormhole-server".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+
+            rt.block_on(async move {
+                // Broadcast shutdown timer countdown only while active
+                let timer_bg = Arc::clone(&server_state.timer);
+                let tx_bg = server_state.ws_tx.clone();
+                let clients_bg = Arc::clone(&server_state.ws_clients);
+                tokio::spawn(async move {
+                    let mut last_rem = 0u64;
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    loop {
+                        interval.tick().await;
+                        let rem = timer_bg.remaining_secs();
+                        if rem != last_rem {
+                            last_rem = rem;
+                            if clients_bg.load(Ordering::Relaxed) > 0 {
+                                let _ = tx_bg.send(format!("{{\"t\":\"tmr\",\"r\":{rem}}}"));
+                            }
+                        }
+                    }
+                });
+
+                let app = server::build_router(server_state.clone());
+                let addr = SocketAddr::from(([0, 0, 0, 0], server_state.port));
+                let listener = match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("Wormhole bind error on {addr}: {e}");
+                        return;
+                    }
+                };
+
+                let _ = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+            });
+        })
+        .expect("failed to spawn server thread");
+
+    tray::run_tray_loop(state, hwnd_slot);
+
+    let _ = shutdown_tx.send(());
+    audio.shutdown();
+    let _ = server_thread.join();
+}
