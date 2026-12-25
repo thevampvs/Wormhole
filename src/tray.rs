@@ -3,10 +3,12 @@ use std::cell::RefCell;
 use qrcode::{Color, QrCode};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    HFONT, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HFONT,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -14,14 +16,15 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
+    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 use crate::config;
@@ -41,15 +44,77 @@ const IDM_OPEN_DOWNLOADS: usize = 1005;
 const IDM_AUTOSTART: usize = 1006;
 const IDM_EXIT: usize = 1007;
 
+const TIMER_FEEDBACK: usize = 1;
+const CLIENT_W: i32 = 420;
+const CLIENT_H: i32 = 605;
+
+const BTN_COUNT: usize = 8;
+
+#[derive(Clone, Copy)]
+struct UiButton {
+    id: usize,
+    rect: RECT,
+}
+
+const BTN_TOP: i32 = 408;
+const BTN_H: i32 = 38;
+const BTN_GAP_X: i32 = 10;
+const BTN_GAP_Y: i32 = 9;
+const BTN_PAD_X: i32 = 20;
+
+fn button_layout(client_w: i32) -> [UiButton; BTN_COUNT] {
+    let col_w = (client_w - BTN_PAD_X * 2 - BTN_GAP_X) / 2;
+    let ids = [
+        IDM_COPY_LINK,
+        IDM_COPY_TOKEN,
+        IDM_ROTATE_TOKEN,
+        IDM_OPEN_DOWNLOADS,
+        IDM_AUTOSTART,
+        IDM_OPEN_BROWSER,
+        IDM_SHOW_QR, // used as "Свернуть в трей" inside window
+        IDM_EXIT,
+    ];
+    let mut out = [UiButton {
+        id: 0,
+        rect: RECT::default(),
+    }; BTN_COUNT];
+    for i in 0..BTN_COUNT {
+        let row = (i / 2) as i32;
+        let col = (i % 2) as i32;
+        let left = BTN_PAD_X + col * (col_w + BTN_GAP_X);
+        let top = BTN_TOP + row * (BTN_H + BTN_GAP_Y);
+        out[i] = UiButton {
+            id: ids[i],
+            rect: RECT {
+                left,
+                top,
+                right: left + col_w,
+                bottom: top + BTN_H,
+            },
+        };
+    }
+    out
+}
+
+fn hit_test_button(client_w: i32, x: i32, y: i32) -> Option<usize> {
+    for (idx, btn) in button_layout(client_w).iter().enumerate() {
+        if x >= btn.rect.left && x <= btn.rect.right && y >= btn.rect.top && y <= btn.rect.bottom {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 thread_local! {
     static TRAY_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
-    static TRAY_HWND: RefCell<isize> = const { RefCell::new(0) };
+    static HOVER_BTN: RefCell<Option<usize>> = const { RefCell::new(None) };
+    static FEEDBACK_TEXT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub fn notify_repaint(hwnd_raw: isize) {
     if hwnd_raw != 0 {
         unsafe {
-            let _ = InvalidateRect(HWND(hwnd_raw as *mut _), None, true);
+            let _ = InvalidateRect(HWND(hwnd_raw as *mut _), None, false);
         }
     }
 }
@@ -65,6 +130,12 @@ fn copy_wide(dst: &mut [u16], text: &str) {
     let len = encoded.len().min(dst.len().saturating_sub(1));
     dst[..len].copy_from_slice(&encoded[..len]);
     dst[len] = 0;
+}
+
+unsafe fn set_feedback(hwnd: HWND, text: &str) {
+    FEEDBACK_TEXT.with(|f| *f.borrow_mut() = Some(text.to_string()));
+    let _ = SetTimer(hwnd, TIMER_FEEDBACK, 2000, None);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
@@ -98,15 +169,28 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
         };
         RegisterClassW(&wc);
 
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut win_rect = RECT {
+            left: 0,
+            top: 0,
+            right: CLIENT_W,
+            bottom: CLIENT_H,
+        };
+        let _ = AdjustWindowRectEx(&mut win_rect, style, false, WINDOW_EX_STYLE(0));
+        let win_w = win_rect.right - win_rect.left;
+        let win_h = win_rect.bottom - win_rect.top;
+
+        // No WS_EX_TOOLWINDOW -> shows normally in taskbar when open,
+        // and hides completely to tray when minimized / closed / "Свернуть в трей".
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WINDOW_EX_STYLE(0),
             CLASS_NAME,
             w!("Wormhole — Wi-Fi пульт"),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            400,
-            510,
+            win_w,
+            win_h,
             HWND::default(),
             None,
             hinst,
@@ -114,8 +198,16 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
         )
         .expect("CreateWindowExW failed");
 
+        // Enable native dark titlebar on Windows 10/11
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
         TRAY_STATE.with(|s| *s.borrow_mut() = Some(state));
-        TRAY_HWND.with(|h| *h.borrow_mut() = hwnd.0 as isize);
         hwnd_slot.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
 
         let mut nid = NOTIFYICONDATAW {
@@ -130,7 +222,6 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
         copy_wide(&mut nid.szTip, "Wormhole — Wi-Fi пульт");
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        // Show QR window immediately on launch so user can scan right away
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
 
@@ -147,9 +238,91 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
 }
 
 unsafe fn show_qr_window(hwnd: HWND) {
-    let _ = InvalidateRect(hwnd, None, true);
+    let _ = InvalidateRect(hwnd, None, false);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
+}
+
+unsafe fn execute_action(hwnd: HWND, id: usize, from_window: bool) {
+    match id {
+        IDM_SHOW_QR => {
+            if from_window {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                show_qr_window(hwnd);
+            }
+        }
+        IDM_OPEN_BROWSER => {
+            let url = TRAY_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| st.current_qr_url())
+                    .unwrap_or_default()
+            });
+            let wide = HSTRING::from(url);
+            let _ = ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+            set_feedback(hwnd, "Открыто в браузере");
+        }
+        IDM_COPY_LINK => {
+            let url = TRAY_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| st.current_qr_url())
+                    .unwrap_or_default()
+            });
+            if system::set_clipboard_text(&url).is_ok() {
+                set_feedback(hwnd, "✓ Ссылка скопирована");
+            }
+        }
+        IDM_COPY_TOKEN => {
+            let tok = TRAY_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| st.current_token())
+                    .unwrap_or_default()
+            });
+            if system::set_clipboard_text(&tok).is_ok() {
+                set_feedback(hwnd, "✓ Токен скопирован");
+            }
+        }
+        IDM_ROTATE_TOKEN => {
+            TRAY_STATE.with(|s| {
+                if let Some(ref st) = *s.borrow() {
+                    st.rotate_token();
+                }
+            });
+            set_feedback(hwnd, "✓ Токен обновлён");
+        }
+        IDM_OPEN_DOWNLOADS => {
+            system::open_downloads_dir();
+            set_feedback(hwnd, "Папка Downloads открыта");
+        }
+        IDM_AUTOSTART => {
+            let next = !config::is_autostart_enabled();
+            if config::set_autostart(next).is_ok() {
+                set_feedback(
+                    hwnd,
+                    if next {
+                        "✓ Автозапуск включён"
+                    } else {
+                        "Автозапуск выключен"
+                    },
+                );
+            }
+        }
+        IDM_EXIT => {
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {
@@ -159,7 +332,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let autostart = config::is_autostart_enabled();
     let autostart_flag = if autostart { MF_CHECKED } else { MF_UNCHECKED };
 
-    let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW_QR, w!("Показать QR-код"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW_QR, w!("Показать окно Wormhole"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_BROWSER, w!("Открыть в браузере"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_LINK, w!("Копировать ссылку"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_TOKEN, w!("Копировать токен"));
@@ -202,14 +375,34 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     )
 }
 
+unsafe fn draw_centered_text(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rect: RECT,
+    text: &str,
+    color: u32,
+) {
+    SetTextColor(hdc, COLORREF(color));
+    let mut r = rect;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(hdc, &mut wide, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 unsafe fn paint_qr_window(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let screen_dc = BeginPaint(hwnd, &mut ps);
 
-    // AMOLED dark background (#0A0A12)
-    let bg_brush = CreateSolidBrush(COLORREF(0x0012_0A0A));
     let mut client = RECT::default();
-    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+    let _ = GetClientRect(hwnd, &mut client);
+    let w = (client.right - client.left).max(1);
+    let h = (client.bottom - client.top).max(1);
+
+    // Double buffer to eliminate any hover flicker
+    let hdc = CreateCompatibleDC(screen_dc);
+    let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    let old_bmp = SelectObject(hdc, bmp);
+
+    // AMOLED dark background (#07070C)
+    let bg_brush = CreateSolidBrush(COLORREF(0x000C_0707));
     FillRect(hdc, &client, bg_brush);
     let _ = DeleteObject(bg_brush);
 
@@ -225,42 +418,55 @@ unsafe fn paint_qr_window(hwnd: HWND) {
             (String::new(), String::new(), String::new(), 0)
         }
     });
+    let autostart = config::is_autostart_enabled();
+    let hover = HOVER_BTN.with(|h| *h.borrow());
+    let feedback = FEEDBACK_TEXT.with(|f| f.borrow().clone());
 
     SetBkMode(hdc, TRANSPARENT);
 
-    // Header title
-    let title_font = make_font(26, 700);
+    // Header
+    let title_font = make_font(25, 700);
     let old_font = SelectObject(hdc, title_font);
-    SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-    let mut title_rect = RECT {
-        left: 0,
-        top: 14,
-        right: client.right,
-        bottom: 48,
-    };
-    let mut title: Vec<u16> = "Wormhole".encode_utf16().collect();
-    DrawTextW(hdc, &mut title, &mut title_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_centered_text(
+        hdc,
+        RECT {
+            left: 0,
+            top: 12,
+            right: client.right,
+            bottom: 44,
+        },
+        "Wormhole",
+        0x00FF_FFFF,
+    );
 
-    // White QR card + crisp QR modules
+    // QR Code white card
     if let Ok(code) = QrCode::new(qr_url.as_bytes()) {
         let width = code.width() as i32;
-        let card_max = (client.right - 64).min(276);
+        let card_max = (client.right - 90).min(248);
         let module = (card_max / (width + 4)).max(3);
         let qr_px = width * module;
         let pad = module * 2;
         let card_size = qr_px + pad * 2;
         let card_left = (client.right - card_size) / 2;
-        let card_top = 58;
+        let card_top = 52;
 
         let white_brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
-        let card_rect = RECT {
-            left: card_left,
-            top: card_top,
-            right: card_left + card_size,
-            bottom: card_top + card_size,
-        };
-        FillRect(hdc, &card_rect, white_brush);
+        let white_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
+        let old_p = SelectObject(hdc, white_pen);
+        let old_b = SelectObject(hdc, white_brush);
+        let _ = RoundRect(
+            hdc,
+            card_left,
+            card_top,
+            card_left + card_size,
+            card_top + card_size,
+            16,
+            16,
+        );
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
         let _ = DeleteObject(white_brush);
+        let _ = DeleteObject(white_pen);
 
         let black_brush = CreateSolidBrush(COLORREF(0x0000_0000));
         let origin_x = card_left + pad;
@@ -281,61 +487,145 @@ unsafe fn paint_qr_window(hwnd: HWND) {
         }
         let _ = DeleteObject(black_brush);
 
-        let info_top = card_top + card_size + 14;
-        let url_font = make_font(17, 600);
+        let info_top = card_top + card_size + 12;
+        let url_font = make_font(16, 600);
         SelectObject(hdc, url_font);
-        SetTextColor(hdc, COLORREF(0x00F6_5C8B)); // #8B5CF6 in BGR
-        let mut url_rect = RECT {
-            left: 12,
-            top: info_top,
-            right: client.right - 12,
-            bottom: info_top + 26,
-        };
-        let mut url_w: Vec<u16> = base_url.encode_utf16().collect();
-        DrawTextW(hdc, &mut url_w, &mut url_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_centered_text(
+            hdc,
+            RECT {
+                left: 12,
+                top: info_top,
+                right: client.right - 12,
+                bottom: info_top + 22,
+            },
+            &base_url,
+            0x00F6_5C8B, // #8B5CF6
+        );
 
-        let sub_font = make_font(14, 400);
         let tok_font = make_font(15, 600);
         SelectObject(hdc, tok_font);
-        SetTextColor(hdc, COLORREF(0x00F8_BD38)); // #38BDF8 in BGR
-        let mut tok_rect = RECT {
-            left: 12,
-            top: info_top + 28,
-            right: client.right - 12,
-            bottom: info_top + 52,
-        };
-        let tok_text = format!("Токен: {token}");
-        let mut tok_w: Vec<u16> = tok_text.encode_utf16().collect();
-        DrawTextW(hdc, &mut tok_w, &mut tok_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_centered_text(
+            hdc,
+            RECT {
+                left: 12,
+                top: info_top + 24,
+                right: client.right - 12,
+                bottom: info_top + 46,
+            },
+            &format!("Токен: {token}"),
+            0x00F8_BD38, // #38BDF8
+        );
 
+        let sub_font = make_font(13, 400);
         SelectObject(hdc, sub_font);
-        SetTextColor(hdc, COLORREF(0x00B8_B0A8));
-        let mut status_rect = RECT {
-            left: 12,
-            top: info_top + 54,
-            right: client.right - 12,
-            bottom: info_top + 76,
+        let status_line = if let Some(msg) = feedback {
+            (msg, 0x005E_C522) // #22C55E green feedback
+        } else {
+            (
+                format!("Подключено устройств: {clients}  •  один Wi-Fi"),
+                0x00A3_8B8B,
+            )
         };
-        let status_text = format!("Подключено устройств: {clients}");
-        let mut status_w: Vec<u16> = status_text.encode_utf16().collect();
-        DrawTextW(hdc, &mut status_w, &mut status_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_centered_text(
+            hdc,
+            RECT {
+                left: 12,
+                top: info_top + 49,
+                right: client.right - 12,
+                bottom: info_top + 70,
+            },
+            &status_line.0,
+            status_line.1,
+        );
 
-        let mut hint_rect = RECT {
-            left: 12,
-            top: info_top + 78,
-            right: client.right - 12,
-            bottom: info_top + 100,
-        };
-        let mut hint_w: Vec<u16> = "Отсканируйте QR-код на телефоне (один Wi-Fi)".encode_utf16().collect();
-        DrawTextW(hdc, &mut hint_w, &mut hint_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-        let _ = DeleteObject(tok_font);
         let _ = DeleteObject(url_font);
+        let _ = DeleteObject(tok_font);
         let _ = DeleteObject(sub_font);
     }
 
+    // Subtle divider line above buttons
+    let div_brush = CreateSolidBrush(COLORREF(0x002E_1D1D));
+    FillRect(
+        hdc,
+        &RECT {
+            left: BTN_PAD_X,
+            top: BTN_TOP - 14,
+            right: client.right - BTN_PAD_X,
+            bottom: BTN_TOP - 13,
+        },
+        div_brush,
+    );
+    let _ = DeleteObject(div_brush);
+
+    // 4x2 control buttons
+    let btn_font = make_font(14, 600);
+    SelectObject(hdc, btn_font);
+    let labels = [
+        "Копировать ссылку",
+        "Копировать токен",
+        "Обновить токен",
+        "Открыть Downloads",
+        if autostart {
+            "Автозапуск: ВКЛ"
+        } else {
+            "Автозапуск: ВЫКЛ"
+        },
+        "Открыть в браузере",
+        "Свернуть в трей",
+        "Закрыть Wormhole",
+    ];
+    for (idx, btn) in button_layout(client.right).iter().enumerate() {
+        let is_hover = hover == Some(idx);
+        let is_danger = btn.id == IDM_EXIT;
+        let is_auto_on = btn.id == IDM_AUTOSTART && autostart;
+
+        let (fill, border, text_color) = if is_danger {
+            if is_hover {
+                (0x0022_183E, 0x0044_44EF, 0x008A_8AFF)
+            } else {
+                (0x0016_1028, 0x002F_2360, 0x0071_71F8)
+            }
+        } else if is_auto_on {
+            if is_hover {
+                (0x001E_3018, 0x005E_C522, 0x00A8_F0A8)
+            } else {
+                (0x0014_2412, 0x003D_7E1A, 0x0086_EFAC)
+            }
+        } else if is_hover {
+            (0x002B_1D21, 0x00F6_5C8B, 0x00FF_FFFF)
+        } else {
+            (0x001F_1414, 0x0038_2323, 0x00FA_F4F4)
+        };
+
+        let brush = CreateSolidBrush(COLORREF(fill));
+        let pen = CreatePen(PS_SOLID, 1, COLORREF(border));
+        let old_b = SelectObject(hdc, brush);
+        let old_p = SelectObject(hdc, pen);
+        let _ = RoundRect(
+            hdc,
+            btn.rect.left,
+            btn.rect.top,
+            btn.rect.right,
+            btn.rect.bottom,
+            12,
+            12,
+        );
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(pen);
+
+        draw_centered_text(hdc, btn.rect, labels[idx], text_color);
+    }
+
+    let _ = DeleteObject(btn_font);
     SelectObject(hdc, old_font);
     let _ = DeleteObject(title_font);
+
+    let _ = BitBlt(screen_dc, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bmp);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(hdc);
     let _ = EndPaint(hwnd, &ps);
 }
 
@@ -359,56 +649,55 @@ unsafe extern "system" fn wnd_proc(
             show_qr_window(hwnd);
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let next = hit_test_button(client.right, x, y);
+            let changed = HOVER_BTN.with(|h| {
+                let mut g = h.borrow_mut();
+                if *g != next {
+                    *g = next;
+                    true
+                } else {
+                    false
+                }
+            });
+            if next.is_some() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
+                    LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                );
+            }
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if msg == WM_LBUTTONUP {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if let Some(idx) = hit_test_button(client.right, x, y) {
+                    let btn_id = button_layout(client.right)[idx].id;
+                    execute_action(hwnd, btn_id, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_FEEDBACK {
+                let _ = KillTimer(hwnd, TIMER_FEEDBACK);
+                FEEDBACK_TEXT.with(|f| *f.borrow_mut() = None);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xffff;
-            match cmd {
-                IDM_SHOW_QR => show_qr_window(hwnd),
-                IDM_OPEN_BROWSER => {
-                    let url = TRAY_STATE.with(|s| {
-                        s.borrow().as_ref().map(|st| st.current_qr_url()).unwrap_or_default()
-                    });
-                    let wide = HSTRING::from(url);
-                    let _ = ShellExecuteW(
-                        HWND::default(),
-                        w!("open"),
-                        PCWSTR(wide.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                }
-                IDM_COPY_LINK => {
-                    let url = TRAY_STATE.with(|s| {
-                        s.borrow().as_ref().map(|st| st.current_qr_url()).unwrap_or_default()
-                    });
-                    let _ = system::set_clipboard_text(&url);
-                }
-                IDM_COPY_TOKEN => {
-                    let tok = TRAY_STATE.with(|s| {
-                        s.borrow().as_ref().map(|st| st.current_token()).unwrap_or_default()
-                    });
-                    let _ = system::set_clipboard_text(&tok);
-                }
-                IDM_ROTATE_TOKEN => {
-                    TRAY_STATE.with(|s| {
-                        if let Some(ref st) = *s.borrow() {
-                            st.rotate_token();
-                        }
-                    });
-                    let _ = InvalidateRect(hwnd, None, true);
-                }
-                IDM_OPEN_DOWNLOADS => {
-                    system::open_downloads_dir();
-                }
-                IDM_AUTOSTART => {
-                    let next = !config::is_autostart_enabled();
-                    let _ = config::set_autostart(next);
-                }
-                IDM_EXIT => {
-                    PostQuitMessage(0);
-                }
-                _ => {}
-            }
+            execute_action(hwnd, cmd, false);
             LRESULT(0)
         }
         WM_PAINT => {
