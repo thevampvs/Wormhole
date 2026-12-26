@@ -69,6 +69,28 @@
   const screenStatus = $('screenStatus');
   const pcFilesList = $('pcFilesList');
   const toastEl = $('toast');
+  const navIndicator = $('navIndicator');
+  const contentEl = document.querySelector('.content');
+
+  let currentTabIdx = 0;
+  let lastPlayState = null;
+
+  function triggerAnim(el, cls) {
+    if (!el) return;
+    el.classList.remove(cls);
+    void el.offsetWidth;
+    el.classList.add(cls);
+  }
+
+  function spawnPadRipple(clientX, clientY) {
+    const rect = trackpad.getBoundingClientRect();
+    const r = document.createElement('span');
+    r.className = 'pad-ripple';
+    r.style.left = `${clientX - rect.left}px`;
+    r.style.top = `${clientY - rect.top}px`;
+    trackpad.appendChild(r);
+    setTimeout(() => r.remove(), 450);
+  }
 
   const ICON_PLAY = 'M8 5v14l11-7z';
   const ICON_PAUSE = 'M6 5h4v14H6zm8 0h4v14h-4z';
@@ -294,6 +316,10 @@
       seekWrap.classList.add('hidden');
     }
 
+    if (lastPlayState !== isPlaying) {
+      lastPlayState = isPlaying;
+      triggerAnim(playPauseBtn, 'pop');
+    }
     playIconPath.setAttribute('d', isPlaying ? ICON_PAUSE : ICON_PLAY);
     playPauseBtn.classList.toggle('playing', isPlaying);
     npArt.classList.toggle('playing', isPlaying);
@@ -304,6 +330,7 @@
         npCover.src = `/api/media/cover?v=${coverId}&t=${encodeURIComponent(token)}`;
         npCover.classList.remove('hidden');
         npPlaceholder.classList.add('hidden');
+        triggerAnim(npCover, 'swap');
       } else {
         npCover.removeAttribute('src');
         npCover.classList.add('hidden');
@@ -446,12 +473,32 @@
     connectWS();
   });
 
-  // Tabs
+  // Tabs with fluid sliding white pill & directional transitions
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
+      const nextIdx = parseInt(btn.dataset.idx || '0', 10);
+      if (nextIdx === currentTabIdx) {
+        if (contentEl) contentEl.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      const dirClass = nextIdx > currentTabIdx ? 'slide-right' : 'slide-left';
+      currentTabIdx = nextIdx;
+
+      if (navIndicator) {
+        navIndicator.style.transform = `translate3d(${nextIdx * 100}%, 0, 0)`;
+      }
       document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${target}`));
+      document.querySelectorAll('.tab').forEach((t) => {
+        const isTarget = t.id === `tab-${target}`;
+        t.classList.remove('slide-right', 'slide-left');
+        t.classList.toggle('active', isTarget);
+        if (isTarget) {
+          void t.offsetWidth;
+          t.classList.add(dirClass);
+        }
+      });
+      if (contentEl) contentEl.scrollTop = 0;
       if (target === 'drop') loadPcFiles();
       vibe(8);
     });
@@ -876,6 +923,7 @@
             send({ t: 'mc', b: 'left', a: 'click' });
             lastTapTime = now;
           }
+          spawnPadRipple(e.clientX, e.clientY);
           vibe(8);
         }
       }

@@ -87,14 +87,18 @@ svg {
   height: 7px;
   border-radius: 50%;
   background: var(--warn);
+  animation: dotPulse 1.4s ease-in-out infinite;
+  transition: background 0.25s ease;
 }
 
 .status-dot.ok {
   background: var(--ok);
+  animation: none;
 }
 
 .status-dot.err {
   background: var(--danger);
+  animation: none;
 }
 
 .topbar-actions {
@@ -126,24 +130,104 @@ svg {
   height: 17px;
 }
 
-/* Main scroll area */
+/* Main scroll area — generous clearance so nothing clips under floating navbar */
 .content {
   flex: 1;
   overflow-y: auto;
-  padding: 6px 14px 92px;
+  overflow-x: hidden;
+  padding: 6px 14px 0;
   display: flex;
   flex-direction: column;
+  -webkit-overflow-scrolling: touch;
 }
 
 .tab {
   display: none;
   flex-direction: column;
   gap: 10px;
-  flex: 1;
+  flex: 1 0 auto;
+  padding-bottom: calc(env(safe-area-inset-bottom) + 114px);
+}
+
+#tab-input.tab {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-bottom: calc(env(safe-area-inset-bottom) + 92px);
 }
 
 .tab.active {
   display: flex;
+}
+
+.tab.slide-right {
+  animation: tabSlideFromRight 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tab.slide-left {
+  animation: tabSlideFromLeft 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tab.active > .stats-grid,
+.tab.active > .card,
+.tab.active > .pad-wrap {
+  animation: cardRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tab.active > :nth-child(2) { animation-delay: 28ms; }
+.tab.active > :nth-child(3) { animation-delay: 56ms; }
+.tab.active > :nth-child(4) { animation-delay: 84ms; }
+.tab.active > :nth-child(5) { animation-delay: 112ms; }
+
+@keyframes tabSlideFromRight {
+  from { opacity: 0; transform: translate3d(18px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes tabSlideFromLeft {
+  from { opacity: 0; transform: translate3d(-18px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes cardRise {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.988); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes dotPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+@keyframes artFade {
+  from { opacity: 0.25; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes btnPop {
+  0% { transform: scale(1); }
+  40% { transform: scale(0.91); }
+  75% { transform: scale(1.05); }
+  100% { transform: scale(1); }
+}
+
+@keyframes modalFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes modalPop {
+  from { opacity: 0; transform: translate3d(0, 16px, 0) scale(0.95); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes toastPop {
+  from { opacity: 0; transform: translate3d(-50%, 12px, 0) scale(0.94); }
+  to { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+}
+
+@keyframes rippleExpand {
+  from { opacity: 0.45; transform: translate(-50%, -50%) scale(0.2); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(2.2); }
 }
 
 /* PC Stats Bento Strip */
@@ -260,12 +344,16 @@ svg {
   justify-content: center;
   gap: 6px;
   cursor: pointer;
-  transition: transform 0.08s ease, background 0.12s ease;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .btn:active {
-  transform: scale(0.96);
+  transform: scale(0.94);
   background: var(--surface-active);
+}
+
+.btn.pop {
+  animation: btnPop 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .btn svg {
@@ -350,6 +438,10 @@ svg {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.np-cover.swap {
+  animation: artFade 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .np-placeholder {
@@ -555,6 +647,18 @@ svg {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+}
+
+.pad-ripple {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.1);
+  pointer-events: none;
+  animation: rippleExpand 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  z-index: 2;
 }
 
 .trackpad-hint {
@@ -855,7 +959,7 @@ svg {
   flex-shrink: 0;
 }
 
-/* Floating pill bottom navbar */
+/* Floating pill bottom navbar with fluid sliding white capsule */
 .navbar-wrap {
   position: fixed;
   left: 0;
@@ -867,19 +971,42 @@ svg {
 }
 
 .navbar {
+  position: relative;
   pointer-events: auto;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  background: rgba(20, 20, 24, 0.92);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  background: rgba(20, 20, 24, 0.88);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 999px;
   padding: 5px;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.75);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.8);
+}
+
+.nav-indicator {
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 5px;
+  width: calc((100% - 10px) / 3);
+  background: #ffffff;
+  border-radius: 999px;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+  transform: translate3d(0%, 0, 0);
+  transition: transform 0.38s cubic-bezier(0.32, 1.18, 0.42, 1);
+  box-shadow: 0 2px 12px rgba(255, 255, 255, 0.18);
+}
+
+.nav-indicator.stretch {
+  transition: transform 0.38s cubic-bezier(0.32, 1.18, 0.42, 1);
 }
 
 .nav-btn {
+  position: relative;
+  z-index: 1;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -893,17 +1020,25 @@ svg {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: color 0.24s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.nav-btn:active {
+  transform: scale(0.93);
 }
 
 .nav-btn svg {
   width: 18px;
   height: 18px;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nav-btn.active {
-  background: #ffffff;
   color: #000000;
+}
+
+.nav-btn.active svg {
+  transform: scale(1.06);
 }
 
 /* Night AMOLED Cinema Mode */
@@ -915,6 +1050,7 @@ svg {
   display: flex;
   flex-direction: column;
   touch-action: none;
+  animation: modalFade 0.28s ease both;
 }
 
 .cinema-zones {
@@ -969,6 +1105,7 @@ svg {
   justify-content: center;
   padding: 20px;
   z-index: 60;
+  animation: modalFade 0.2s ease both;
 }
 
 .modal-card {
@@ -978,6 +1115,7 @@ svg {
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 22px;
   padding: 18px;
+  animation: modalPop 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .modal-wide {
@@ -1115,7 +1253,7 @@ svg {
   position: fixed;
   bottom: calc(env(safe-area-inset-bottom) + 84px);
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   background: #202026;
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--text);
@@ -1126,6 +1264,7 @@ svg {
   z-index: 95;
   max-width: 90vw;
   text-align: center;
+  animation: toastPop 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .hidden {
