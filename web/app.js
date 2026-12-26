@@ -3,6 +3,7 @@
 
   const STORAGE_TOKEN = 'wh_token';
   const STORAGE_SENS = 'wh_sens';
+  const STORAGE_AUTOCLIP = 'wh_autoclip';
 
   const params = new URLSearchParams(location.search);
   const urlToken = params.get('t');
@@ -31,6 +32,15 @@
   const statusText = $('statusText');
   const hostName = $('hostName');
   const qrSwitchBtn = $('qrSwitchBtn');
+  const statCpu = $('statCpu');
+  const statCpuBar = $('statCpuBar');
+  const statRam = $('statRam');
+  const statRamBar = $('statRamBar');
+  const statNet = $('statNet');
+  const statNetBar = $('statNetBar');
+  const cinemaOverlay = $('cinemaOverlay');
+  const cinemaFeedback = $('cinemaFeedback');
+  const autoClipToggle = $('autoClipToggle');
   const npArt = $('npArt');
   const npCover = $('npCover');
   const npPlaceholder = $('npPlaceholder');
@@ -71,6 +81,120 @@
       window.WormholeApp.openQrScanner();
     });
   }
+
+  let autoClipEnabled = localStorage.getItem(STORAGE_AUTOCLIP) === '1';
+  if (autoClipToggle) {
+    autoClipToggle.checked = autoClipEnabled;
+    autoClipToggle.addEventListener('change', () => {
+      autoClipEnabled = autoClipToggle.checked;
+      localStorage.setItem(STORAGE_AUTOCLIP, autoClipEnabled ? '1' : '0');
+      toast(autoClipEnabled ? 'Авто-буфер включён' : 'Авто-буфер выключен');
+    });
+  }
+
+  function updateStatsUI(sys) {
+    if (!sys) return;
+    const cpu = sys.cpu || 0;
+    const ramPct = sys.ram_pct || 0;
+    const ramUsed = (sys.ram_used || 0).toFixed(1);
+    const ramTotal = Math.round(sys.ram_total || 0);
+    const rx = sys.rx_kbps || 0;
+    statCpu.textContent = `${cpu}%`;
+    statCpuBar.style.width = `${Math.min(100, cpu)}%`;
+    statRam.textContent = ramTotal > 0 ? `${ramUsed}/${ramTotal}G` : `${ramPct}%`;
+    statRamBar.style.width = `${Math.min(100, ramPct)}%`;
+    if (rx >= 1024) {
+      statNet.textContent = `${(rx / 1024).toFixed(1)} МБ/с`;
+    } else {
+      statNet.textContent = `${rx} КБ/с`;
+    }
+    statNetBar.style.width = `${Math.min(100, Math.round((rx / 5000) * 100))}%`;
+  }
+
+  // Expose voice recognition result hook for APK
+  window.__wormholeVoiceText = (text) => {
+    if (text && text.trim()) {
+      send({ t: 'txt', s: text.trim() });
+      toast(`Напечатано: ${text.trim().slice(0, 28)}`);
+    }
+  };
+
+  // Night AMOLED Cinema Mode
+  let cinemaStartY = null;
+  let cinemaVolAccum = 0;
+  let cinemaFbTimer = null;
+  function showCinemaFeedback(text) {
+    cinemaFeedback.textContent = text;
+    cinemaFeedback.classList.remove('hidden');
+    clearTimeout(cinemaFbTimer);
+    cinemaFbTimer = setTimeout(() => cinemaFeedback.classList.add('hidden'), 650);
+  }
+  $('cinemaBtn').addEventListener('click', () => {
+    vibe(12);
+    cinemaOverlay.classList.remove('hidden');
+  });
+  $('closeCinemaBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    cinemaOverlay.classList.add('hidden');
+  });
+  cinemaOverlay.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('#closeCinemaBtn')) return;
+    cinemaStartY = e.clientY;
+    cinemaVolAccum = 0;
+  });
+  cinemaOverlay.addEventListener('pointermove', (e) => {
+    if (cinemaStartY === null) return;
+    const dy = cinemaStartY - e.clientY;
+    cinemaVolAccum += dy;
+    cinemaStartY = e.clientY;
+    if (Math.abs(cinemaVolAccum) >= 28) {
+      const step = cinemaVolAccum > 0 ? 5 : -5;
+      cinemaVolAccum = 0;
+      send({ t: 'vol_step', d: step });
+      showCinemaFeedback(step > 0 ? 'Громче +5%' : 'Тише −5%');
+    }
+  });
+  cinemaOverlay.addEventListener('pointerup', (e) => {
+    if (e.target.closest('#closeCinemaBtn')) return;
+    const moved = cinemaStartY !== null ? Math.abs(cinemaVolAccum) : 0;
+    cinemaStartY = null;
+    if (moved < 10) {
+      const x = e.clientX / Math.max(1, window.innerWidth);
+      if (x < 0.32) {
+        send({ t: 'seek', d: -10 });
+        showCinemaFeedback('−10 сек');
+      } else if (x > 0.68) {
+        send({ t: 'seek', d: 10 });
+        showCinemaFeedback('+10 сек');
+      } else {
+        send({ t: 'key', k: 'media_play' });
+        showCinemaFeedback('Плей / Пауза');
+      }
+      vibe(10);
+    }
+  });
+
+  // Voice input button (APK Speech Recognizer + Web fallback)
+  $('voiceBtn').addEventListener('click', () => {
+    vibe(12);
+    if (window.WormholeApp && typeof window.WormholeApp.startVoiceInput === 'function') {
+      window.WormholeApp.startVoiceInput();
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      toast('Голосовой ввод доступен в APK');
+      return;
+    }
+    const rec = new SR();
+    rec.lang = 'ru-RU';
+    rec.onresult = (ev) => {
+      const txt = ev.results[0]?.[0]?.transcript;
+      if (txt) window.__wormholeVoiceText(txt);
+    };
+    rec.start();
+    toast('Говорите…');
+  });
 
   // Expose hardware volume key hook for native Android APK
   window.__wormholeVolStep = (delta) => {
@@ -253,12 +377,24 @@
           updateVolumeUI(msg.vol, msg.mute);
           updateTimerUI(msg.rem);
           if (msg.media) updateMediaUI(msg.media);
+          if (msg.sys) updateStatsUI(msg.sys);
         } else if (msg.t === 'vol') {
           updateVolumeUI(msg.v, msg.m);
         } else if (msg.t === 'tmr') {
           updateTimerUI(msg.r);
         } else if (msg.t === 'media') {
           updateMediaUI(msg);
+        } else if (msg.t === 'sys') {
+          updateStatsUI(msg);
+        } else if (msg.t === 'clip') {
+          if (autoClipEnabled && msg.text) {
+            clipContent.textContent = msg.text;
+            clipPreview.classList.remove('hidden');
+            if (window.WormholeApp && typeof window.WormholeApp.copyToClipboard === 'function') {
+              window.WormholeApp.copyToClipboard(msg.text);
+            }
+            toast('Буфер ПК синхронизирован');
+          }
         } else if (msg.t === 'pc_files') {
           loadPcFiles();
         }
@@ -842,7 +978,7 @@
       tCtx.beginPath();
       tCtx.moveTo(lastTabletPt.x, lastTabletPt.y);
       tCtx.lineTo(pt.x, pt.y);
-      tCtx.strokeStyle = 'rgba(139, 92, 246, 0.78)';
+      tCtx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
       tCtx.lineCap = 'round';
       tCtx.lineWidth = Math.max(1.5, pt.pressure * 8);
       tCtx.stroke();

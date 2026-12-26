@@ -22,6 +22,7 @@ use crate::media::{MediaController, MediaInfo};
 use crate::mirror::{MirrorEvent, MirrorState};
 use crate::pen;
 use crate::screen;
+use crate::stats::{StatsController, SysStats};
 use crate::system::{self, SharedFiles, ShutdownTimer};
 
 #[derive(RustEmbed)]
@@ -36,6 +37,7 @@ pub struct AppState {
     pub mac: Option<String>,
     pub audio: AudioController,
     pub media: MediaController,
+    pub stats: StatsController,
     pub timer: Arc<ShutdownTimer>,
     pub shared_files: Arc<SharedFiles>,
     pub mirror: Arc<MirrorState>,
@@ -90,6 +92,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_mirror_frame).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/api/mirror/stop", post(api_mirror_stop))
+        .route("/api/quick/play-pause", post(api_quick_play_pause))
         .route("/ws/mirror", get(ws_mirror_handler))
         .route("/api/clipboard", get(api_get_clipboard).post(api_set_clipboard))
         .route("/api/open-url", post(api_open_url))
@@ -243,6 +246,7 @@ struct StateResponse {
     host: String,
     mac: Option<String>,
     media: MediaInfo,
+    sys: SysStats,
 }
 
 async fn api_state(State(state): State<AppState>) -> Json<StateResponse> {
@@ -255,7 +259,13 @@ async fn api_state(State(state): State<AppState>) -> Json<StateResponse> {
         host,
         mac: state.mac.clone(),
         media: state.media.current(),
+        sys: state.stats.current(),
     })
+}
+
+async fn api_quick_play_pause() -> Response {
+    input::press_key("media_play");
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
 async fn api_audio_mixer(State(state): State<AppState>) -> Response {
@@ -606,6 +616,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     let mut shutdown = state.shutdown_rx.clone();
     let audio = state.audio.current();
     let media = state.media.current();
+    let sys = state.stats.current();
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
     let init = serde_json::json!({
         "t": "init",
@@ -614,7 +625,8 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
         "rem": state.timer.remaining_secs(),
         "host": host,
         "mac": state.mac,
-        "media": media
+        "media": media,
+        "sys": sys
     })
     .to_string();
     let _ = socket.send(Message::Text(init.into())).await;

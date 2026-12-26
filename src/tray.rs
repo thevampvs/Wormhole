@@ -431,8 +431,8 @@ unsafe fn paint_qr_window(hwnd: HWND) {
     let bmp = CreateCompatibleBitmap(screen_dc, w, h);
     let old_bmp = SelectObject(hdc, bmp);
 
-    // AMOLED dark background (#07070C)
-    let bg_brush = CreateSolidBrush(COLORREF(0x000C_0707));
+    // Obsidian dark background (#0B0B0D)
+    let bg_brush = CreateSolidBrush(COLORREF(0x000D_0B0B));
     FillRect(hdc, &client, bg_brush);
     let _ = DeleteObject(bg_brush);
 
@@ -529,7 +529,7 @@ unsafe fn paint_qr_window(hwnd: HWND) {
                 bottom: info_top + 22,
             },
             &base_url,
-            0x00F6_5C8B, // #8B5CF6
+            0x00E4_E4E7, // crisp light gray
         );
 
         let tok_font = make_font(15, 600);
@@ -543,7 +543,7 @@ unsafe fn paint_qr_window(hwnd: HWND) {
                 bottom: info_top + 46,
             },
             &format!("Токен: {token}"),
-            0x00F8_BD38, // #38BDF8
+            0x00FA_C7A8, // #A8C7FA Google sky accent
         );
 
         let sub_font = make_font(13, 400);
@@ -611,20 +611,20 @@ unsafe fn paint_qr_window(hwnd: HWND) {
 
         let (fill, border, text_color) = if is_danger {
             if is_hover {
-                (0x0022_183E, 0x0044_44EF, 0x008A_8AFF)
+                (0x001E_1938, 0x0052_52D8, 0x0099_99FF)
             } else {
-                (0x0016_1028, 0x002F_2360, 0x0071_71F8)
+                (0x0014_1222, 0x002B_234A, 0x007E_7EF5)
             }
         } else if is_auto_on {
             if is_hover {
-                (0x001E_3018, 0x005E_C522, 0x00A8_F0A8)
+                (0x001C_2C1A, 0x0058_B84A, 0x00AE_F0A8)
             } else {
-                (0x0014_2412, 0x003D_7E1A, 0x0086_EFAC)
+                (0x0014_2013, 0x0033_6E2A, 0x008A_E884)
             }
         } else if is_hover {
-            (0x002B_1D21, 0x00F6_5C8B, 0x00FF_FFFF)
+            (0x0024_2429, 0x0046_464F, 0x00FF_FFFF)
         } else {
-            (0x001F_1414, 0x0038_2323, 0x00FA_F4F4)
+            (0x0019_191D, 0x002B_2B32, 0x00F2_F2F5)
         };
 
         let brush = CreateSolidBrush(COLORREF(fill));
