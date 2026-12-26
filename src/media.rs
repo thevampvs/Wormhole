@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::broadcast;
+use windows::Foundation::TimeSpan;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -13,6 +14,7 @@ use windows::Storage::Streams::DataReader;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
+const TICKS_PER_SEC: i64 = 10_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MediaInfo {
@@ -20,6 +22,8 @@ pub struct MediaInfo {
     pub artist: String,
     pub status: String,
     pub cover: u64,
+    pub pos: u64,
+    pub dur: u64,
 }
 
 impl Default for MediaInfo {
@@ -29,6 +33,8 @@ impl Default for MediaInfo {
             artist: String::new(),
             status: "stopped".into(),
             cover: 0,
+            pos: 0,
+            dur: 0,
         }
     }
 }
@@ -41,11 +47,17 @@ pub struct CoverData {
     pub id: u64,
 }
 
+enum MediaCmd {
+    SeekDelta(i64),
+    SeekTo(u64),
+}
+
 #[derive(Clone)]
 pub struct MediaController {
     state: Arc<RwLock<MediaInfo>>,
     cover: Arc<RwLock<Option<CoverData>>>,
     stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<MediaCmd>,
 }
 
 impl MediaController {
@@ -53,6 +65,7 @@ impl MediaController {
         let state = Arc::new(RwLock::new(MediaInfo::default()));
         let cover = Arc::new(RwLock::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<MediaCmd>();
 
         let state_bg = Arc::clone(&state);
         let cover_bg = Arc::clone(&cover);
@@ -68,11 +81,62 @@ impl MediaController {
                 let mut last_track_key = (String::new(), String::new());
                 let mut next_cover_id: u64 = 1;
 
+                let mut pending_cmd: Option<MediaCmd> = None;
+
                 while !stop_bg.load(Ordering::Relaxed) {
                     if manager.is_none() {
                         manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                             .ok()
                             .and_then(|op| op.get().ok());
+                    }
+
+                    // Handle pending seek commands immediately
+                    let mut cmds = Vec::new();
+                    if let Some(c) = pending_cmd.take() {
+                        cmds.push(c);
+                    }
+                    while let Ok(c) = rx.try_recv() {
+                        cmds.push(c);
+                    }
+                    for cmd in cmds {
+                        if let Some(ref mgr) = manager {
+                            if let Ok(session) = mgr.GetCurrentSession() {
+                                let ok = match cmd {
+                                    MediaCmd::SeekTo(secs) => session
+                                        .TryChangePlaybackPositionAsync((secs as i64) * TICKS_PER_SEC)
+                                        .ok()
+                                        .and_then(|op| op.get().ok())
+                                        .unwrap_or(false),
+                                    MediaCmd::SeekDelta(delta) => {
+                                        if let Ok(tl) = session.GetTimelineProperties() {
+                                            let cur = tl.Position().map(|t| t.Duration).unwrap_or(0);
+                                            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                                            let mut target = cur + delta * TICKS_PER_SEC;
+                                            if target < 0 {
+                                                target = 0;
+                                            }
+                                            if end > 0 && target > end {
+                                                target = end;
+                                            }
+                                            session
+                                                .TryChangePlaybackPositionAsync(target)
+                                                .ok()
+                                                .and_then(|op| op.get().ok())
+                                                .unwrap_or(false)
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                };
+                                if !ok {
+                                    if let MediaCmd::SeekDelta(delta) = cmd {
+                                        crate::input::press_key(if delta < 0 { "left" } else { "right" });
+                                    }
+                                }
+                            } else if let MediaCmd::SeekDelta(delta) = cmd {
+                                crate::input::press_key(if delta < 0 { "left" } else { "right" });
+                            }
+                        }
                     }
 
                     let mut current_info = MediaInfo::default();
@@ -90,6 +154,22 @@ impl MediaController {
                                         _ => "stopped",
                                     })
                                     .unwrap_or("stopped");
+
+                                let (pos, dur) = session
+                                    .GetTimelineProperties()
+                                    .ok()
+                                    .map(|tl| {
+                                        let p: TimeSpan = tl.Position().unwrap_or(TimeSpan { Duration: 0 });
+                                        let e: TimeSpan = tl.EndTime().unwrap_or(TimeSpan { Duration: 0 });
+                                        let s: TimeSpan = tl.StartTime().unwrap_or(TimeSpan { Duration: 0 });
+                                        let d_ticks = (e.Duration - s.Duration).max(0);
+                                        let p_ticks = (p.Duration - s.Duration).max(0).min(d_ticks);
+                                        (
+                                            (p_ticks / TICKS_PER_SEC) as u64,
+                                            (d_ticks / TICKS_PER_SEC) as u64,
+                                        )
+                                    })
+                                    .unwrap_or((0, 0));
 
                                 if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
                                     if let Ok(props) = props_op.get() {
@@ -128,6 +208,8 @@ impl MediaController {
                                             artist,
                                             status: status.into(),
                                             cover: cover_id,
+                                            pos,
+                                            dur,
                                         };
                                     }
                                 }
@@ -159,6 +241,8 @@ impl MediaController {
                                 "artist": current_info.artist,
                                 "status": current_info.status,
                                 "cover": current_info.cover,
+                                "pos": current_info.pos,
+                                "dur": current_info.dur,
                             })
                             .to_string();
                             let _ = ws_tx.send(msg);
@@ -170,11 +254,10 @@ impl MediaController {
                     } else {
                         2000
                     };
-                    let step = Duration::from_millis(100);
-                    let mut waited = 0u64;
-                    while waited < sleep_ms && !stop_bg.load(Ordering::Relaxed) {
-                        thread::sleep(step);
-                        waited += 100;
+                    match rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+                        Ok(cmd) => pending_cmd = Some(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
 
@@ -182,7 +265,12 @@ impl MediaController {
             })
             .expect("failed to spawn media thread");
 
-        Self { state, cover, stop }
+        Self {
+            state,
+            cover,
+            stop,
+            tx,
+        }
     }
 
     pub fn current(&self) -> MediaInfo {
@@ -191,6 +279,14 @@ impl MediaController {
 
     pub fn cover_data(&self) -> Option<CoverData> {
         self.cover.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn seek_delta(&self, secs: i64) {
+        let _ = self.tx.send(MediaCmd::SeekDelta(secs));
+    }
+
+    pub fn seek_to(&self, secs: u64) {
+        let _ = self.tx.send(MediaCmd::SeekTo(secs));
     }
 
     pub fn shutdown(&self) {

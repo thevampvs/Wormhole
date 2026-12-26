@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, HDROP,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
+    WM_DESTROY, WM_DROPFILES, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION,
+    WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 use crate::config;
@@ -46,7 +47,7 @@ const IDM_EXIT: usize = 1007;
 
 const TIMER_FEEDBACK: usize = 1;
 const CLIENT_W: i32 = 420;
-const CLIENT_H: i32 = 605;
+const CLIENT_H: i32 = 626;
 
 const BTN_COUNT: usize = 8;
 
@@ -153,7 +154,11 @@ unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
     }
 }
 
-pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomic::AtomicIsize>) {
+pub fn run_tray_loop(
+    state: AppState,
+    hwnd_slot: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    start_minimized: bool,
+) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let icon = load_app_icon(hinst);
@@ -221,9 +226,12 @@ pub fn run_tray_loop(state: AppState, hwnd_slot: std::sync::Arc<std::sync::atomi
         };
         copy_wide(&mut nid.szTip, "Wormhole — Wi-Fi пульт");
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        DragAcceptFiles(hwnd, true);
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        if !start_minimized {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -619,6 +627,22 @@ unsafe fn paint_qr_window(hwnd: HWND) {
     }
 
     let _ = DeleteObject(btn_font);
+
+    let hint_font = make_font(12, 400);
+    SelectObject(hdc, hint_font);
+    draw_centered_text(
+        hdc,
+        RECT {
+            left: 12,
+            top: client.bottom - 28,
+            right: client.right - 12,
+            bottom: client.bottom - 8,
+        },
+        "Перетащите файлы сюда, чтобы забрать с телефона",
+        0x0078_6464,
+    );
+    let _ = DeleteObject(hint_font);
+
     SelectObject(hdc, old_font);
     let _ = DeleteObject(title_font);
 
@@ -702,6 +726,42 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PAINT => {
             paint_qr_window(hwnd);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut added = 0usize;
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize]));
+                    let ok = TRAY_STATE.with(|s| {
+                        if let Some(ref st) = *s.borrow() {
+                            st.shared_files.add_dropped_file(path)
+                        } else {
+                            false
+                        }
+                    });
+                    if ok {
+                        added += 1;
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if added > 0 {
+                TRAY_STATE.with(|s| {
+                    if let Some(ref st) = *s.borrow() {
+                        let _ = st.ws_tx.send("{\"t\":\"pc_files\"}".into());
+                    }
+                });
+                set_feedback(hwnd, &format!("✓ Доступно на телефоне: {added} файл(ов)"));
+            }
             LRESULT(0)
         }
         WM_SIZE => {

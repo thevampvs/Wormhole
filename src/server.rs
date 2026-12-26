@@ -18,7 +18,8 @@ use crate::audio::AudioController;
 use crate::config;
 use crate::input;
 use crate::media::{MediaController, MediaInfo};
-use crate::system::{self, ShutdownTimer};
+use crate::screen;
+use crate::system::{self, SharedFiles, ShutdownTimer};
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -29,9 +30,11 @@ pub struct AppState {
     pub token: Arc<RwLock<String>>,
     pub lan_url: Arc<RwLock<String>>,
     pub port: u16,
+    pub mac: Option<String>,
     pub audio: AudioController,
     pub media: MediaController,
     pub timer: Arc<ShutdownTimer>,
+    pub shared_files: Arc<SharedFiles>,
     pub ws_clients: Arc<AtomicUsize>,
     pub ws_tx: broadcast::Sender<String>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -72,6 +75,12 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/api/state", get(api_state))
         .route("/api/media/cover", get(api_media_cover))
+        .route("/api/audio/mixer", get(api_audio_mixer))
+        .route("/api/audio/app", post(api_audio_app))
+        .route("/api/audio/device", post(api_audio_device))
+        .route("/api/screenshot", get(api_screenshot))
+        .route("/api/pc-files", get(api_pc_files))
+        .route("/api/pc-files/download", get(api_pc_file_download))
         .route("/api/clipboard", get(api_get_clipboard).post(api_set_clipboard))
         .route("/api/open-url", post(api_open_url))
         .route(
@@ -205,6 +214,7 @@ struct StateResponse {
     mute: bool,
     rem: u64,
     host: String,
+    mac: Option<String>,
     media: MediaInfo,
 }
 
@@ -216,8 +226,92 @@ async fn api_state(State(state): State<AppState>) -> Json<StateResponse> {
         mute: audio.muted,
         rem: state.timer.remaining_secs(),
         host,
+        mac: state.mac.clone(),
         media: state.media.current(),
     })
+}
+
+async fn api_audio_mixer(State(state): State<AppState>) -> Response {
+    let audio = state.audio.clone();
+    match tokio::task::spawn_blocking(move || audio.get_mixer()).await {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AppAudioPayload {
+    pid: u32,
+    vol: Option<u8>,
+    mute: Option<bool>,
+}
+
+async fn api_audio_app(State(state): State<AppState>, Json(payload): Json<AppAudioPayload>) -> Response {
+    state.audio.set_app_volume(payload.pid, payload.vol, payload.mute);
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct DevicePayload {
+    id: String,
+}
+
+async fn api_audio_device(State(state): State<AppState>, Json(payload): Json<DevicePayload>) -> Response {
+    state.audio.set_default_device(payload.id);
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn api_screenshot() -> Response {
+    match tokio::task::spawn_blocking(|| screen::capture_primary_jpeg(75)).await {
+        Ok(Ok(bytes)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_pc_files(State(state): State<AppState>) -> Response {
+    let files = state.shared_files.list_files();
+    (StatusCode::OK, Json(serde_json::json!({ "files": files }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct DownloadQuery {
+    src: Option<String>,
+    id: Option<u64>,
+    name: Option<String>,
+}
+
+async fn api_pc_file_download(
+    State(state): State<AppState>,
+    Query(q): Query<DownloadQuery>,
+) -> Response {
+    let src = q.src.as_deref().unwrap_or("downloads");
+    let Some((path, filename)) = state.shared_files.resolve(src, q.id, q.name.as_deref()) else {
+        return (StatusCode::NOT_FOUND, "File not found").into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response();
+    };
+    let mime = mime_guess::from_path(&filename).first_or_octet_stream();
+    let safe_ascii = filename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect::<String>();
+    let disp = format!("attachment; filename=\"{safe_ascii}\"");
+    let mut headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(mime.as_ref()) {
+        headers.insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cd) = HeaderValue::from_str(&disp) {
+        headers.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 async fn api_media_cover(State(state): State<AppState>) -> Response {
@@ -360,8 +454,14 @@ enum WsCommand {
     Hotkey { c: String },
     #[serde(rename = "vol")]
     Volume { v: u8 },
+    #[serde(rename = "vol_step")]
+    VolumeStep { d: i16 },
     #[serde(rename = "mute")]
     Mute,
+    #[serde(rename = "seek")]
+    Seek { d: i64 },
+    #[serde(rename = "seek_to")]
+    SeekTo { p: u64 },
     #[serde(rename = "pwr")]
     Power { a: String },
     #[serde(rename = "tmr")]
@@ -392,6 +492,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
         "mute": audio.muted,
         "rem": state.timer.remaining_secs(),
         "host": host,
+        "mac": state.mac,
         "media": media
     })
     .to_string();
@@ -425,13 +526,26 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 WsCommand::Volume { v } => {
                                     state.audio.set_volume(v);
                                 }
+                                WsCommand::VolumeStep { d } => {
+                                    state.audio.step_volume(d);
+                                }
                                 WsCommand::Mute => {
                                     state.audio.toggle_mute();
                                 }
+                                WsCommand::Seek { d } => {
+                                    state.media.seek_delta(d);
+                                }
+                                WsCommand::SeekTo { p } => {
+                                    state.media.seek_to(p);
+                                }
                                 WsCommand::Power { a } => match a.as_str() {
                                     "lock" => system::lock_workstation(),
+                                    "screen_off" => system::screen_off(),
                                     "sleep" => {
                                         std::thread::spawn(system::sleep_pc);
+                                    }
+                                    "reboot" => {
+                                        std::thread::spawn(system::reboot_now);
                                     }
                                     "shutdown" => {
                                         std::thread::spawn(system::shutdown_now);

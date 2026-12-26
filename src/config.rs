@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 
 use windows::core::w;
+use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_INFO};
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -32,6 +34,64 @@ pub fn detect_lan_ip() -> IpAddr {
         }
     }
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+pub fn detect_lan_mac(lan_ip: IpAddr) -> Option<String> {
+    let target_ip = match lan_ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(_) => String::new(),
+    };
+
+    unsafe {
+        let mut buf_len = 0u32;
+        let rc = GetAdaptersInfo(None, &mut buf_len);
+        if rc != ERROR_BUFFER_OVERFLOW.0 && rc != 0 {
+            return None;
+        }
+        if buf_len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; buf_len as usize];
+        let head = buf.as_mut_ptr() as *mut IP_ADAPTER_INFO;
+        if GetAdaptersInfo(Some(head), &mut buf_len) != 0 {
+            return None;
+        }
+
+        let mut fallback: Option<String> = None;
+        let mut cur = head;
+        while !cur.is_null() {
+            let info = &*cur;
+            let len = info.AddressLength as usize;
+            if len == 6 && info.Address[..6].iter().any(|&b| b != 0) {
+                let mac = format!(
+                    "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                    info.Address[0],
+                    info.Address[1],
+                    info.Address[2],
+                    info.Address[3],
+                    info.Address[4],
+                    info.Address[5]
+                );
+                let ip_bytes: Vec<u8> = info
+                    .IpAddressList
+                    .IpAddress
+                    .String
+                    .iter()
+                    .take_while(|&&b| b != 0)
+                    .map(|&b| b as u8)
+                    .collect();
+                let ip_str = String::from_utf8_lossy(&ip_bytes).trim().to_string();
+                if !target_ip.is_empty() && ip_str == target_ip {
+                    return Some(mac);
+                }
+                if fallback.is_none() && ip_str != "0.0.0.0" && !ip_str.is_empty() {
+                    fallback = Some(mac);
+                }
+            }
+            cur = info.Next;
+        }
+        fallback
+    }
 }
 
 pub fn is_local_ip(ip: IpAddr) -> bool {
@@ -143,7 +203,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let result = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("current_exe failed: {e}"))?;
-            let value = format!("\"{}\"", exe.to_string_lossy());
+            let value = format!("\"{}\" --minimized", exe.to_string_lossy());
             let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes))

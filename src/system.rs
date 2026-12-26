@@ -1,14 +1,16 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use serde::Serialize;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LUID};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LUID, WPARAM};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, TOKEN_PRIVILEGES,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
@@ -18,11 +20,13 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::{
-    ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_POWEROFF, SHUTDOWN_REASON,
+    ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_POWEROFF, EWX_REBOOT, SHUTDOWN_REASON,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, SW_SHOWNORMAL, WM_SYSCOMMAND,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -259,6 +263,156 @@ pub fn shutdown_now() {
             .args(["/s", "/t", "0"])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+    }
+}
+
+pub fn reboot_now() {
+    let ok = unsafe {
+        enable_shutdown_privilege()
+            && ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0)).is_ok()
+    };
+    if !ok {
+        let _ = Command::new("shutdown")
+            .args(["/r", "/t", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+pub fn screen_off() {
+    unsafe {
+        let _ = PostMessageW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(2),
+        );
+    }
+}
+
+#[derive(Clone)]
+struct DroppedEntry {
+    id: u64,
+    path: PathBuf,
+    name: String,
+    size: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SharedFileInfo {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub src: String,
+}
+
+pub struct SharedFiles {
+    dropped: RwLock<Vec<DroppedEntry>>,
+    next_id: AtomicU64,
+}
+
+impl SharedFiles {
+    pub fn new() -> Self {
+        Self {
+            dropped: RwLock::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn add_dropped_file(&self, path: PathBuf) -> bool {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.dropped.write() {
+            g.insert(
+                0,
+                DroppedEntry {
+                    id,
+                    path,
+                    name,
+                    size: meta.len(),
+                },
+            );
+            if g.len() > 25 {
+                g.truncate(25);
+            }
+        }
+        true
+    }
+
+    pub fn list_files(&self) -> Vec<SharedFileInfo> {
+        let mut out = Vec::new();
+        if let Ok(g) = self.dropped.read() {
+            for e in g.iter() {
+                if e.path.exists() {
+                    out.push(SharedFileInfo {
+                        id: e.id,
+                        name: e.name.clone(),
+                        size: e.size,
+                        src: "drop".into(),
+                    });
+                }
+            }
+        }
+
+        let downloads = get_downloads_dir();
+        if let Ok(rd) = std::fs::read_dir(&downloads) {
+            let mut recent: Vec<(SystemTime, String, u64)> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|entry| {
+                    let meta = entry.metadata().ok()?;
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    Some((mtime, name, meta.len()))
+                })
+                .collect();
+            recent.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, name, size) in recent.into_iter().take(12) {
+                out.push(SharedFileInfo {
+                    id: 0,
+                    name,
+                    size,
+                    src: "downloads".into(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn resolve(&self, src: &str, id: Option<u64>, name: Option<&str>) -> Option<(PathBuf, String)> {
+        if src == "drop" {
+            let target_id = id?;
+            let g = self.dropped.read().ok()?;
+            let entry = g.iter().find(|e| e.id == target_id)?;
+            if entry.path.is_file() {
+                return Some((entry.path.clone(), entry.name.clone()));
+            }
+            return None;
+        }
+        let raw_name = name?;
+        let safe = sanitize_filename(raw_name);
+        let downloads = get_downloads_dir();
+        let path = downloads.join(&safe);
+        if path.is_file() {
+            Some((path, safe))
+        } else {
+            None
+        }
     }
 }
 

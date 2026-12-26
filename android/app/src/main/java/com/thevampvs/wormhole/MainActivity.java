@@ -3,6 +3,7 @@ package com.thevampvs.wormhole;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -12,12 +13,15 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -36,9 +40,16 @@ import android.widget.Toast;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+
 public class MainActivity extends Activity {
     private static final String PREFS = "wormhole_prefs";
     private static final String KEY_URL = "last_url";
+    private static final String KEY_MAC = "last_mac";
+    private static final String KEY_HOST = "last_host";
+    private static final String KEY_TOKEN = "last_token";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_CAMERA = 1002;
 
@@ -48,14 +59,24 @@ public class MainActivity extends Activity {
     private EditText urlInput;
     private TextView statusLabel;
     private Button retryBtn;
+    private Button wolBtn;
     private ValueCallback<Uri[]> fileCallback;
     private String currentUrl = "";
+    private String savedMac = "";
+    private String savedHost = "";
+    private String savedToken = "";
     private boolean pageFailed = false;
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        currentUrl = prefs.getString(KEY_URL, "");
+        savedMac = prefs.getString(KEY_MAC, "");
+        savedHost = prefs.getString(KEY_HOST, "");
+        savedToken = prefs.getString(KEY_TOKEN, "");
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -71,6 +92,31 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
 
         webView.addJavascriptInterface(new WormholeBridge(), "WormholeApp");
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            try {
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                if (savedToken != null && !savedToken.isEmpty()) {
+                    req.addRequestHeader("X-Wormhole-Token", savedToken);
+                }
+                req.setMimeType(mimetype);
+                String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                if (fileName == null || fileName.isEmpty()) {
+                    fileName = "wormhole-file";
+                }
+                req.setTitle(fileName);
+                req.setDescription("Загрузка с ПК через Wormhole");
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    dm.enqueue(req);
+                    Toast.makeText(this, "Скачивание: " + fileName, Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable t) {
+                Toast.makeText(this, "Ошибка загрузки: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -131,13 +177,11 @@ public class MainActivity extends Activity {
 
         setContentView(root);
 
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        currentUrl = prefs.getString(KEY_URL, "");
         if (!currentUrl.isEmpty()) {
             urlInput.setText(currentUrl);
             connectTo(currentUrl);
         } else {
-            showConnectPanel("Отсканируйте QR-код из трея Wormhole на ПК", false);
+            showConnectPanel("Отсканируйте QR-код из окна Wormhole на ПК", false);
         }
     }
 
@@ -151,8 +195,8 @@ public class MainActivity extends Activity {
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(92), dp(92));
-        logoLp.bottomMargin = dp(14);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(88), dp(88));
+        logoLp.bottomMargin = dp(12);
         panel.addView(logo, logoLp);
 
         TextView title = new TextView(this);
@@ -172,16 +216,16 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT
         );
         stLp.topMargin = dp(8);
-        stLp.bottomMargin = dp(26);
+        stLp.bottomMargin = dp(22);
         panel.addView(statusLabel, stLp);
 
         Button scanBtn = makeButton("Сканировать QR-код", "#8B5CF6", "#FFFFFF");
         scanBtn.setOnClickListener(v -> launchQrScanner());
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(52)
+                dp(50)
         );
-        btnLp.bottomMargin = dp(12);
+        btnLp.bottomMargin = dp(10);
         panel.addView(scanBtn, btnLp);
 
         retryBtn = makeButton("Повторить подключение", "#141422", "#38BDF8");
@@ -193,10 +237,20 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(48)
+                dp(46)
         );
-        retryLp.bottomMargin = dp(22);
+        retryLp.bottomMargin = dp(10);
         panel.addView(retryBtn, retryLp);
+
+        wolBtn = makeButton("⚡ Разбудить ПК (Wake-on-LAN)", "#18291E", "#86EFAC");
+        wolBtn.setVisibility(savedMac.isEmpty() ? View.GONE : View.VISIBLE);
+        wolBtn.setOnClickListener(v -> sendWakeOnLan());
+        LinearLayout.LayoutParams wolLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(46)
+        );
+        wolLp.bottomMargin = dp(20);
+        panel.addView(wolBtn, wolLp);
 
         urlInput = new EditText(this);
         urlInput.setHint("http://192.168.x.x:7878/?t=...");
@@ -222,7 +276,7 @@ public class MainActivity extends Activity {
         connectBtn.setOnClickListener(v -> {
             String raw = urlInput.getText().toString().trim();
             if (raw.isEmpty()) {
-                Toast.makeText(this, "Введите адрес из трея Wormhole", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Введите адрес из окна Wormhole", Toast.LENGTH_SHORT).show();
                 return;
             }
             if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
@@ -250,6 +304,8 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(13));
         if ("#141422".equals(bgHex)) {
             bg.setStroke(dp(1), Color.parseColor("#2A2A42"));
+        } else if ("#18291E".equals(bgHex)) {
+            bg.setStroke(dp(1), Color.parseColor("#2F6B3E"));
         }
         b.setBackground(bg);
         return b;
@@ -258,6 +314,9 @@ public class MainActivity extends Activity {
     private void showConnectPanel(String message, boolean showRetry) {
         statusLabel.setText(message);
         retryBtn.setVisibility(showRetry && !currentUrl.isEmpty() ? View.VISIBLE : View.GONE);
+        if (wolBtn != null) {
+            wolBtn.setVisibility(savedMac != null && !savedMac.isEmpty() ? View.VISIBLE : View.GONE);
+        }
         webView.setVisibility(View.GONE);
         connectPanel.setVisibility(View.VISIBLE);
     }
@@ -272,6 +331,77 @@ public class MainActivity extends Activity {
         urlInput.setText(url);
         statusLabel.setText("Подключение…");
         webView.loadUrl(url);
+    }
+
+    private void sendWakeOnLan() {
+        if (savedMac == null || savedMac.isEmpty()) {
+            Toast.makeText(this, "MAC-адрес ПК ещё не сохранён", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String macStr = savedMac;
+        final String urlStr = currentUrl;
+        new Thread(() -> {
+            try {
+                String clean = macStr.replace(":", "").replace("-", "").trim();
+                if (clean.length() != 12) {
+                    throw new IllegalArgumentException("Неверный MAC: " + macStr);
+                }
+                byte[] macBytes = new byte[6];
+                for (int i = 0; i < 6; i++) {
+                    macBytes[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+                }
+                byte[] packet = new byte[6 + 16 * 6];
+                for (int i = 0; i < 6; i++) {
+                    packet[i] = (byte) 0xFF;
+                }
+                for (int i = 6; i < packet.length; i += 6) {
+                    System.arraycopy(macBytes, 0, packet, i, 6);
+                }
+
+                try (DatagramSocket socket = new DatagramSocket()) {
+                    socket.setBroadcast(true);
+                    InetAddress global = InetAddress.getByName("255.255.255.255");
+                    socket.send(new DatagramPacket(packet, packet.length, global, 9));
+
+                    // Also send to subnet broadcast if we know PC IPv4
+                    try {
+                        String host = Uri.parse(urlStr).getHost();
+                        if (host != null && host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) {
+                            String[] parts = host.split("\\.");
+                            String subnet = parts[0] + "." + parts[1] + "." + parts[2] + ".255";
+                            InetAddress subAddr = InetAddress.getByName(subnet);
+                            socket.send(new DatagramPacket(packet, packet.length, subAddr, 9));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "Сигнал Wake-on-LAN отправлен (" + (savedHost.isEmpty() ? macStr : savedHost) + ")",
+                        Toast.LENGTH_LONG
+                ).show());
+            } catch (Throwable t) {
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "Ошибка Wake-on-LAN: " + t.getMessage(),
+                        Toast.LENGTH_LONG
+                ).show());
+            }
+        }).start();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (connectPanel.getVisibility() == View.GONE) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                webView.evaluateJavascript("window.__wormholeVolStep && window.__wormholeVolStep(5);", null);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                webView.evaluateJavascript("window.__wormholeVolStep && window.__wormholeVolStep(-5);", null);
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     private void launchQrScanner() {
@@ -365,6 +495,26 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openQrScanner() {
             runOnUiThread(MainActivity.this::launchQrScanner);
+        }
+
+        @JavascriptInterface
+        public void savePcInfo(String mac, String host, String token) {
+            runOnUiThread(() -> {
+                SharedPreferences.Editor ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+                if (mac != null && !mac.isEmpty()) {
+                    savedMac = mac;
+                    ed.putString(KEY_MAC, mac);
+                }
+                if (host != null && !host.isEmpty()) {
+                    savedHost = host;
+                    ed.putString(KEY_HOST, host);
+                }
+                if (token != null && !token.isEmpty()) {
+                    savedToken = token;
+                    ed.putString(KEY_TOKEN, token);
+                }
+                ed.apply();
+            });
         }
     }
 }

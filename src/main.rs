@@ -4,6 +4,7 @@ mod audio;
 mod config;
 mod input;
 mod media;
+mod screen;
 mod server;
 mod system;
 mod tray;
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use audio::AudioController;
 use media::MediaController;
 use server::AppState;
-use system::ShutdownTimer;
+use system::{SharedFiles, ShutdownTimer};
 
 fn main() {
     // Single-instance guard
@@ -38,8 +39,10 @@ fn main() {
         h
     };
 
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let port = config::port();
     let lan_ip = config::detect_lan_ip();
+    let lan_mac = config::detect_lan_mac(lan_ip);
     let lan_url = format!("http://{lan_ip}:{port}");
     let token = config::load_or_create_token();
 
@@ -49,6 +52,7 @@ fn main() {
     let audio = AudioController::new(Arc::clone(&ws_clients), ws_tx.clone());
     let media = MediaController::new(Arc::clone(&ws_clients), ws_tx.clone());
     let timer = Arc::new(ShutdownTimer::new());
+    let shared_files = Arc::new(SharedFiles::new());
 
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let hwnd_for_notify = Arc::clone(&hwnd_slot);
@@ -60,9 +64,11 @@ fn main() {
         token: Arc::new(RwLock::new(token)),
         lan_url: Arc::new(RwLock::new(lan_url)),
         port,
+        mac: lan_mac,
         audio: audio.clone(),
         media: media.clone(),
         timer: Arc::clone(&timer),
+        shared_files,
         ws_clients: Arc::clone(&ws_clients),
         ws_tx: ws_tx.clone(),
         shutdown_rx: shutdown_watch_rx,
@@ -123,7 +129,7 @@ fn main() {
         })
         .expect("failed to spawn server thread");
 
-    tray::run_tray_loop(state, hwnd_slot);
+    tray::run_tray_loop(state, hwnd_slot, start_minimized);
 
     let _ = shutdown_watch_tx.send(true);
     let _ = shutdown_tx.send(());

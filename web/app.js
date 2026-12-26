@@ -4,7 +4,6 @@
   const STORAGE_TOKEN = 'wh_token';
   const STORAGE_SENS = 'wh_sens';
 
-  // Extract token from URL once and persist in localStorage
   const params = new URLSearchParams(location.search);
   const urlToken = params.get('t');
   if (urlToken) {
@@ -20,9 +19,11 @@
   let retryDelay = 400;
   let reconnectTimer = null;
   let isDraggingVol = false;
+  let isDraggingSeek = false;
   let lastVolSent = 0;
   let volTimeout = null;
   let toastTimer = null;
+  let pendingPowerAction = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -36,6 +37,10 @@
   const npTitle = $('npTitle');
   const npArtist = $('npArtist');
   const npState = $('npState');
+  const seekWrap = $('seekWrap');
+  const npSeek = $('npSeek');
+  const npPos = $('npPos');
+  const npDur = $('npDur');
   const playPauseBtn = $('playPauseBtn');
   const playIconPath = $('playIconPath');
   const volSlider = $('volSlider');
@@ -44,7 +49,15 @@
   const timerBadge = $('timerBadge');
   const authModal = $('authModal');
   const tokenInput = $('tokenInput');
-  const shutdownModal = $('shutdownModal');
+  const powerModal = $('powerModal');
+  const powerModalTitle = $('powerModalTitle');
+  const mixerModal = $('mixerModal');
+  const deviceList = $('deviceList');
+  const appList = $('appList');
+  const screenModal = $('screenModal');
+  const screenImg = $('screenImg');
+  const screenStatus = $('screenStatus');
+  const pcFilesList = $('pcFilesList');
   const toastEl = $('toast');
 
   const ICON_PLAY = 'M8 5v14l11-7z';
@@ -59,50 +72,15 @@
     });
   }
 
+  // Expose hardware volume key hook for native Android APK
+  window.__wormholeVolStep = (delta) => {
+    send({ t: 'vol_step', d: delta });
+  };
+
   npCover.addEventListener('error', () => {
     npCover.classList.add('hidden');
     npPlaceholder.classList.remove('hidden');
   });
-
-  function updateMediaUI(media) {
-    if (!media) return;
-    const title = (media.title || '').trim();
-    const artist = (media.artist || '').trim();
-    const status = media.status || 'stopped';
-    const isPlaying = status === 'playing';
-    const coverId = media.cover || 0;
-
-    npTitle.textContent = title || 'Нет активного медиа';
-    npArtist.textContent = artist || (title ? ' ' : 'Запустите музыку или видео на ПК');
-
-    if (isPlaying) {
-      npState.textContent = '● Играет';
-      npState.className = 'np-state';
-    } else if (status === 'paused') {
-      npState.textContent = 'На паузе';
-      npState.className = 'np-state paused';
-    } else {
-      npState.textContent = '';
-      npState.className = 'np-state paused';
-    }
-
-    playIconPath.setAttribute('d', isPlaying ? ICON_PAUSE : ICON_PLAY);
-    playPauseBtn.classList.toggle('playing', isPlaying);
-    npArt.classList.toggle('playing', isPlaying);
-
-    if (coverId !== currentCoverId) {
-      currentCoverId = coverId;
-      if (coverId > 0) {
-        npCover.src = `/api/media/cover?v=${coverId}&t=${encodeURIComponent(token)}`;
-        npCover.classList.remove('hidden');
-        npPlaceholder.classList.add('hidden');
-      } else {
-        npCover.removeAttribute('src');
-        npCover.classList.add('hidden');
-        npPlaceholder.classList.remove('hidden');
-      }
-    }
-  }
 
   function toast(msg) {
     toastEl.textContent = msg;
@@ -126,13 +104,73 @@
   }
 
   function formatTimer(secs) {
-    if (!secs || secs <= 0) return '';
+    if (!secs || secs <= 0) return '0:00';
     const h = Math.floor(secs / 3600);
     const m = Math.floor((secs % 3600) / 60);
-    const s = secs % 60;
-    const mm = String(m).padStart(2, '0');
+    const s = Math.floor(secs % 60);
     const ss = String(s).padStart(2, '0');
-    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} Б`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} МБ`;
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} ГБ`;
+  }
+
+  function updateMediaUI(media) {
+    if (!media) return;
+    const title = (media.title || '').trim();
+    const artist = (media.artist || '').trim();
+    const status = media.status || 'stopped';
+    const isPlaying = status === 'playing';
+    const coverId = media.cover || 0;
+    const pos = media.pos || 0;
+    const dur = media.dur || 0;
+
+    npTitle.textContent = title || 'Нет активного медиа';
+    npArtist.textContent = artist || (title ? ' ' : 'Запустите музыку или видео на ПК');
+
+    if (isPlaying) {
+      npState.textContent = '● Играет';
+      npState.className = 'np-state';
+    } else if (status === 'paused') {
+      npState.textContent = 'На паузе';
+      npState.className = 'np-state paused';
+    } else {
+      npState.textContent = '';
+      npState.className = 'np-state paused';
+    }
+
+    if (dur > 0) {
+      seekWrap.classList.remove('hidden');
+      if (!isDraggingSeek) {
+        npSeek.max = dur;
+        npSeek.value = Math.min(pos, dur);
+        npPos.textContent = formatTimer(pos);
+      }
+      npDur.textContent = formatTimer(dur);
+    } else {
+      seekWrap.classList.add('hidden');
+    }
+
+    playIconPath.setAttribute('d', isPlaying ? ICON_PAUSE : ICON_PLAY);
+    playPauseBtn.classList.toggle('playing', isPlaying);
+    npArt.classList.toggle('playing', isPlaying);
+
+    if (coverId !== currentCoverId) {
+      currentCoverId = coverId;
+      if (coverId > 0) {
+        npCover.src = `/api/media/cover?v=${coverId}&t=${encodeURIComponent(token)}`;
+        npCover.classList.remove('hidden');
+        npPlaceholder.classList.add('hidden');
+      } else {
+        npCover.removeAttribute('src');
+        npCover.classList.add('hidden');
+        npPlaceholder.classList.remove('hidden');
+      }
+    }
   }
 
   function updateVolumeUI(vol, muted) {
@@ -194,6 +232,9 @@
         const msg = JSON.parse(ev.data);
         if (msg.t === 'init') {
           if (msg.host) hostName.textContent = msg.host;
+          if (window.WormholeApp && typeof window.WormholeApp.savePcInfo === 'function') {
+            window.WormholeApp.savePcInfo(msg.mac || '', msg.host || '', token);
+          }
           updateVolumeUI(msg.vol, msg.mute);
           updateTimerUI(msg.rem);
           if (msg.media) updateMediaUI(msg.media);
@@ -203,6 +244,8 @@
           updateTimerUI(msg.r);
         } else if (msg.t === 'media') {
           updateMediaUI(msg);
+        } else if (msg.t === 'pc_files') {
+          loadPcFiles();
         }
       } catch { /* ignore */ }
     };
@@ -258,11 +301,12 @@
       const target = btn.dataset.tab;
       document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${target}`));
+      if (target === 'drop') loadPcFiles();
       vibe(8);
     });
   });
 
-  // Generic key / hotkey / power / timer buttons
+  // Generic key / hotkey / seek / power / timer buttons
   document.querySelectorAll('[data-key]').forEach((el) => {
     el.addEventListener('click', () => {
       vibe(12);
@@ -277,11 +321,34 @@
     });
   });
 
+  document.querySelectorAll('[data-seek]').forEach((el) => {
+    el.addEventListener('click', () => {
+      vibe(10);
+      send({ t: 'seek', d: parseInt(el.dataset.seek, 10) });
+    });
+  });
+
+  // Seek slider
+  npSeek.addEventListener('pointerdown', () => { isDraggingSeek = true; });
+  npSeek.addEventListener('input', () => {
+    npPos.textContent = formatTimer(parseInt(npSeek.value, 10));
+  });
+  ['pointerup', 'pointercancel', 'change'].forEach((ev) => {
+    npSeek.addEventListener(ev, () => {
+      if (!isDraggingSeek && ev !== 'change') return;
+      isDraggingSeek = false;
+      send({ t: 'seek_to', p: parseInt(npSeek.value, 10) });
+    });
+  });
+
   document.querySelectorAll('[data-pwr]').forEach((el) => {
     el.addEventListener('click', () => {
+      const a = el.dataset.pwr;
       vibe(18);
-      send({ t: 'pwr', a: el.dataset.pwr });
-      toast(el.dataset.pwr === 'lock' ? 'Экран заблокирован' : 'Переход в сон…');
+      send({ t: 'pwr', a });
+      if (a === 'lock') toast('Экран заблокирован');
+      else if (a === 'sleep') toast('Переход в сон…');
+      else if (a === 'screen_off') toast('Монитор выключен');
     });
   });
 
@@ -294,19 +361,27 @@
     });
   });
 
-  // Shutdown confirmation
-  $('shutdownBtn').addEventListener('click', () => {
+  // Power confirmation modal (Shutdown / Reboot)
+  function openPowerModal(action, title) {
+    pendingPowerAction = action;
+    powerModalTitle.textContent = title;
     vibe(20);
-    shutdownModal.classList.remove('hidden');
+    powerModal.classList.remove('hidden');
+  }
+  $('shutdownBtn').addEventListener('click', () => openPowerModal('shutdown', 'Выключить ПК?'));
+  $('rebootBtn').addEventListener('click', () => openPowerModal('reboot', 'Перезагрузить ПК?'));
+  $('cancelPowerBtn').addEventListener('click', () => {
+    pendingPowerAction = null;
+    powerModal.classList.add('hidden');
   });
-  $('cancelShutdownBtn').addEventListener('click', () => {
-    shutdownModal.classList.add('hidden');
-  });
-  $('confirmShutdownBtn').addEventListener('click', () => {
-    shutdownModal.classList.add('hidden');
+  $('confirmPowerBtn').addEventListener('click', () => {
+    const a = pendingPowerAction;
+    pendingPowerAction = null;
+    powerModal.classList.add('hidden');
+    if (!a) return;
     vibe(30);
-    send({ t: 'pwr', a: 'shutdown' });
-    toast('Выключение ПК…');
+    send({ t: 'pwr', a });
+    toast(a === 'reboot' ? 'Перезагрузка ПК…' : 'Выключение ПК…');
   });
 
   // Volume
@@ -342,6 +417,132 @@
     send({ t: 'mute' });
   });
 
+  // Per-app Mixer & Output Device Switcher
+  async function loadMixer() {
+    deviceList.innerHTML = '<div class="pc-files-hint">Загрузка…</div>';
+    appList.innerHTML = '';
+    try {
+      const res = await apiFetch('/api/audio/mixer');
+      const data = await res.json();
+      deviceList.innerHTML = '';
+      (data.devices || []).forEach((dev) => {
+        const b = document.createElement('button');
+        b.className = 'btn device-btn' + (dev.active ? ' active' : '');
+        b.textContent = (dev.active ? '● ' : '') + dev.name;
+        b.addEventListener('click', async () => {
+          vibe(12);
+          await apiFetch('/api/audio/device', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: dev.id })
+          });
+          toast('Устройство переключено');
+          setTimeout(loadMixer, 250);
+        });
+        deviceList.appendChild(b);
+      });
+
+      appList.innerHTML = '';
+      if (!data.apps || !data.apps.length) {
+        appList.innerHTML = '<div class="pc-files-hint">Нет активных приложений со звуком</div>';
+        return;
+      }
+      data.apps.forEach((app) => {
+        const row = document.createElement('div');
+        row.className = 'app-row';
+        const top = document.createElement('div');
+        top.className = 'app-row-top';
+        const name = document.createElement('span');
+        name.className = 'app-name';
+        name.textContent = `${app.name} (${app.vol}%)`;
+        const mBtn = document.createElement('button');
+        mBtn.className = 'btn app-mute-btn' + (app.mute ? ' muted' : '');
+        mBtn.textContent = app.mute ? 'Muted' : 'Mute';
+        let isMuted = app.mute;
+        mBtn.addEventListener('click', async () => {
+          isMuted = !isMuted;
+          mBtn.classList.toggle('muted', isMuted);
+          mBtn.textContent = isMuted ? 'Muted' : 'Mute';
+          await apiFetch('/api/audio/app', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pid: app.pid, mute: isMuted })
+          });
+        });
+        top.appendChild(name);
+        top.appendChild(mBtn);
+
+        const sl = document.createElement('input');
+        sl.type = 'range';
+        sl.min = '0';
+        sl.max = '100';
+        sl.value = String(app.vol);
+        sl.className = 'slider';
+        let appTimer = null;
+        sl.addEventListener('input', () => {
+          const v = parseInt(sl.value, 10);
+          name.textContent = `${app.name} (${v}%)`;
+          clearTimeout(appTimer);
+          appTimer = setTimeout(() => {
+            apiFetch('/api/audio/app', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pid: app.pid, vol: v })
+            }).catch(() => {});
+          }, 40);
+        });
+
+        row.appendChild(top);
+        row.appendChild(sl);
+        appList.appendChild(row);
+      });
+    } catch (err) {
+      deviceList.innerHTML = `<div class="pc-files-hint">Ошибка: ${err.message}</div>`;
+    }
+  }
+
+  $('openMixerBtn').addEventListener('click', () => {
+    vibe(10);
+    mixerModal.classList.remove('hidden');
+    loadMixer();
+  });
+  $('refreshMixerBtn').addEventListener('click', loadMixer);
+  $('closeMixerBtn').addEventListener('click', () => mixerModal.classList.add('hidden'));
+
+  // Screenshot modal
+  function loadScreenshot() {
+    screenImg.classList.add('hidden');
+    screenStatus.textContent = 'Захват экрана…';
+    screenStatus.classList.remove('hidden');
+    const url = `/api/screenshot?t=${encodeURIComponent(token)}&ts=${Date.now()}`;
+    screenImg.onload = () => {
+      screenStatus.classList.add('hidden');
+      screenImg.classList.remove('hidden');
+    };
+    screenImg.onerror = () => {
+      screenStatus.textContent = 'Не удалось снять скриншот';
+    };
+    screenImg.src = url;
+  }
+
+  $('screenshotBtn').addEventListener('click', () => {
+    vibe(12);
+    screenModal.classList.remove('hidden');
+    loadScreenshot();
+  });
+  $('refreshScreenBtn').addEventListener('click', loadScreenshot);
+  $('closeScreenBtn').addEventListener('click', () => screenModal.classList.add('hidden'));
+  $('downloadScreenBtn').addEventListener('click', () => {
+    const url = `/api/screenshot?t=${encodeURIComponent(token)}&ts=${Date.now()}`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `wormhole-screen-${Date.now()}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    toast('Сохранение скриншота…');
+  });
+
   // Sensitivity selector
   document.querySelectorAll('.sens-btn').forEach((btn) => {
     const val = parseFloat(btn.dataset.sens);
@@ -355,13 +556,14 @@
     });
   });
 
-  // Multi-touch trackpad
+  // Multi-touch trackpad with tap-and-hold drag
   const trackpad = $('trackpad');
   const activePointers = new Map();
   let gestureStart = 0;
   let maxPointers = 0;
   let movedDist = 0;
   let lastTapTime = 0;
+  let isDragging = false;
   let lastTwoMid = null;
   let pendingDx = 0;
   let pendingDy = 0;
@@ -391,10 +593,16 @@
     if (e.target.closest('.sens-group')) return;
     trackpad.setPointerCapture(e.pointerId);
     if (activePointers.size === 0) {
-      gestureStart = performance.now();
+      const now = performance.now();
+      gestureStart = now;
       maxPointers = 0;
       movedDist = 0;
       lastTwoMid = null;
+      if (now - lastTapTime < 260) {
+        isDragging = true;
+        send({ t: 'mc', b: 'left', a: 'down' });
+        vibe(15);
+      }
     }
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (activePointers.size > maxPointers) maxPointers = activePointers.size;
@@ -435,6 +643,13 @@
     if (!activePointers.has(e.pointerId)) return;
     activePointers.delete(e.pointerId);
     if (activePointers.size === 0) {
+      if (isDragging) {
+        isDragging = false;
+        send({ t: 'mc', b: 'left', a: 'up' });
+        lastTapTime = 0;
+        lastTwoMid = null;
+        return;
+      }
       const dt = performance.now() - gestureStart;
       if (dt < 260 && movedDist < 12) {
         if (maxPointers === 2) {
@@ -460,6 +675,7 @@
   trackpad.addEventListener('pointercancel', endPointer);
 
   $('lmbBtn').addEventListener('click', () => { vibe(10); send({ t: 'mc', b: 'left', a: 'click' }); });
+  $('mmbBtn').addEventListener('click', () => { vibe(10); send({ t: 'mc', b: 'middle', a: 'click' }); });
   $('rmbBtn').addEventListener('click', () => { vibe(10); send({ t: 'mc', b: 'right', a: 'click' }); });
 
   // Android-friendly RU/EN keyboard bar
@@ -558,6 +774,50 @@
     }
   });
 
+  // PC -> Phone shared files
+  async function loadPcFiles() {
+    if (!token) return;
+    try {
+      const res = await apiFetch('/api/pc-files');
+      const data = await res.json();
+      const files = data.files || [];
+      pcFilesList.innerHTML = '';
+      if (!files.length) {
+        pcFilesList.innerHTML = '<div class="pc-files-hint">Файлов пока нет</div>';
+        return;
+      }
+      files.forEach((f) => {
+        const row = document.createElement('div');
+        row.className = 'pc-file-row';
+        const meta = document.createElement('div');
+        meta.className = 'pc-file-meta';
+        const name = document.createElement('div');
+        name.className = 'pc-file-name';
+        name.textContent = f.name;
+        const sub = document.createElement('div');
+        sub.className = 'pc-file-sub';
+        sub.textContent = `${f.src === 'drop' ? 'Из окна Wormhole' : 'Downloads'} • ${formatBytes(f.size)}`;
+        meta.appendChild(name);
+        meta.appendChild(sub);
+
+        const dl = document.createElement('a');
+        dl.className = 'btn accent pc-file-dl';
+        dl.textContent = 'Скачать';
+        const q = f.src === 'drop'
+          ? `src=drop&id=${f.id}&t=${encodeURIComponent(token)}`
+          : `src=downloads&name=${encodeURIComponent(f.name)}&t=${encodeURIComponent(token)}`;
+        dl.href = `/api/pc-files/download?${q}`;
+        dl.setAttribute('download', f.name);
+
+        row.appendChild(meta);
+        row.appendChild(dl);
+        pcFilesList.appendChild(row);
+      });
+    } catch { /* ignore */ }
+  }
+
+  $('refreshPcFilesBtn').addEventListener('click', loadPcFiles);
+
   // File upload with progress
   const fileInput = $('fileInput');
   const progressWrap = $('progressWrap');
@@ -598,6 +858,7 @@
           });
           vibe(16);
           toast(`Сохранено в Downloads: ${(data.saved || []).length}`);
+          loadPcFiles();
         } catch {
           toast('Файлы загружены');
         }
@@ -615,12 +876,10 @@
     xhr.send(fd);
   });
 
-  // Register lightweight service worker
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
-  // Refresh audio state when tab becomes visible
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) {
       connectWS();
