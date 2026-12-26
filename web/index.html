@@ -100,6 +100,7 @@
           <button class="btn chip-btn accent" id="screenshotBtn">Скриншот ПК</button>
           <button class="btn chip-btn" data-pwr="screen_off">Погасить экран</button>
         </div>
+        <button class="btn chip-btn full-btn mt-sm hidden" id="castScreenBtn">Экран телефона → ПК</button>
       </div>
 
       <div class="card">
@@ -140,7 +141,9 @@
     <section class="tab" id="tab-input">
       <div class="pad-wrap">
         <div class="trackpad" id="trackpad">
-          <div class="trackpad-hint">1 палец — курсор / тап<br>Двойной тап + держать — перетащить<br>2 пальца — скролл / ПКМ</div>
+          <button class="tablet-launch-btn" id="openTabletBtn" type="button" title="Режим графического планшета S Pen">✒ Планшет</button>
+          <div class="pen-badge hidden" id="penBadge">✒ S Pen</div>
+          <div class="trackpad-hint">1 палец — курсор / тап<br>Двойной тап + держать — перетащить<br>2 пальца — скролл / ПКМ<br>S Pen — наведение, нажатие, защита от ладони</div>
           <div class="sens-group" id="sensGroup">
             <button class="sens-btn" data-sens="1">1×</button>
             <button class="sens-btn active" data-sens="1.5">1.5×</button>
@@ -278,6 +281,21 @@
         <button class="btn accent" id="downloadScreenBtn">Скачать</button>
       </div>
     </div>
+  </div>
+
+  <!-- Fullscreen S Pen Graphics Tablet overlay -->
+  <div class="tablet-overlay hidden" id="tabletOverlay">
+    <div class="tablet-bar">
+      <div class="tablet-status" id="tabletStatus">✒ S Pen • Наведение</div>
+      <div class="tablet-actions">
+        <button class="mini-pill-btn" data-hk="ctrl_z" type="button">Undo</button>
+        <button class="mini-pill-btn" data-hk="ctrl_y" type="button">Redo</button>
+        <button class="mini-pill-btn" id="tabletRmbBtn" type="button">ПКМ</button>
+        <button class="mini-pill-btn tablet-close-btn" id="closeTabletBtn" type="button">Выйти</button>
+      </div>
+    </div>
+    <canvas class="tablet-canvas" id="tabletCanvas"></canvas>
+    <div class="tablet-hint">Водите S Pen по экрану — абсолютный ввод Windows Ink (сила нажатия + наклон + боковая кнопка)</div>
   </div>
 
   <!-- Auth token overlay -->

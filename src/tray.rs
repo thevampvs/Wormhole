@@ -44,6 +44,7 @@ const IDM_ROTATE_TOKEN: usize = 1004;
 const IDM_OPEN_DOWNLOADS: usize = 1005;
 const IDM_AUTOSTART: usize = 1006;
 const IDM_EXIT: usize = 1007;
+const IDM_OPEN_MIRROR: usize = 1009;
 
 const TIMER_FEEDBACK: usize = 1;
 const CLIENT_W: i32 = 420;
@@ -71,7 +72,7 @@ fn button_layout(client_w: i32) -> [UiButton; BTN_COUNT] {
         IDM_ROTATE_TOKEN,
         IDM_OPEN_DOWNLOADS,
         IDM_AUTOSTART,
-        IDM_OPEN_BROWSER,
+        IDM_OPEN_MIRROR,
         IDM_SHOW_QR, // used as "Свернуть в трей" inside window
         IDM_EXIT,
     ];
@@ -279,6 +280,26 @@ unsafe fn execute_action(hwnd: HWND, id: usize, from_window: bool) {
             );
             set_feedback(hwnd, "Открыто в браузере");
         }
+        IDM_OPEN_MIRROR => {
+            let url = TRAY_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| format!("http://127.0.0.1:{}/mirror?t={}", st.port, st.current_token()))
+                    .unwrap_or_default()
+            });
+            if !url.is_empty() {
+                let wide = HSTRING::from(url);
+                let _ = ShellExecuteW(
+                    HWND::default(),
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+                set_feedback(hwnd, "Окно трансляции открыто");
+            }
+        }
         IDM_COPY_LINK => {
             let url = TRAY_STATE.with(|s| {
                 s.borrow()
@@ -341,6 +362,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let autostart_flag = if autostart { MF_CHECKED } else { MF_UNCHECKED };
 
     let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW_QR, w!("Показать окно Wormhole"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_MIRROR, w!("Экран телефона"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_BROWSER, w!("Открыть в браузере"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_LINK, w!("Копировать ссылку"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_TOKEN, w!("Копировать токен"));
@@ -578,7 +600,7 @@ unsafe fn paint_qr_window(hwnd: HWND) {
         } else {
             "Автозапуск: ВЫКЛ"
         },
-        "Открыть в браузере",
+        "Экран телефона",
         "Свернуть в трей",
         "Закрыть Wormhole",
     ];

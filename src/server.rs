@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -18,6 +19,8 @@ use crate::audio::AudioController;
 use crate::config;
 use crate::input;
 use crate::media::{MediaController, MediaInfo};
+use crate::mirror::{MirrorEvent, MirrorState};
+use crate::pen;
 use crate::screen;
 use crate::system::{self, SharedFiles, ShutdownTimer};
 
@@ -35,6 +38,7 @@ pub struct AppState {
     pub media: MediaController,
     pub timer: Arc<ShutdownTimer>,
     pub shared_files: Arc<SharedFiles>,
+    pub mirror: Arc<MirrorState>,
     pub ws_clients: Arc<AtomicUsize>,
     pub ws_tx: broadcast::Sender<String>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -81,6 +85,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/screenshot", get(api_screenshot))
         .route("/api/pc-files", get(api_pc_files))
         .route("/api/pc-files/download", get(api_pc_file_download))
+        .route(
+            "/api/mirror/frame",
+            post(api_mirror_frame).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/api/mirror/stop", post(api_mirror_stop))
+        .route("/ws/mirror", get(ws_mirror_handler))
         .route("/api/clipboard", get(api_get_clipboard).post(api_set_clipboard))
         .route("/api/open-url", post(api_open_url))
         .route(
@@ -92,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/", get(serve_index))
+        .route("/mirror", get(serve_mirror))
         .merge(api)
         .route("/{*path}", get(serve_static))
         .layer(middleware::from_fn(local_only_middleware))
@@ -169,6 +180,22 @@ async fn serve_index(
     Query(q): Query<IndexQuery>,
 ) -> Response {
     let mut resp = serve_embedded("index.html");
+    if let Some(t) = q.t {
+        if t == state.current_token() {
+            let cookie = format!("wh_token={t}; Path=/; SameSite=Lax; Max-Age=31536000");
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+    }
+    resp
+}
+
+async fn serve_mirror(
+    State(state): State<AppState>,
+    Query(q): Query<IndexQuery>,
+) -> Response {
+    let mut resp = serve_embedded("mirror.html");
     if let Some(t) = q.t {
         if t == state.current_token() {
             let cookie = format!("wh_token={t}; Path=/; SameSite=Lax; Max-Age=31536000");
@@ -423,6 +450,86 @@ async fn api_upload(mut multipart: Multipart) -> Response {
         .into_response()
 }
 
+async fn api_mirror_frame(State(state): State<AppState>, body: Bytes) -> Response {
+    if body.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let started = state.mirror.push_frame(body.to_vec());
+    if started {
+        let port = state.port;
+        let tok = state.current_token();
+        let url = format!("http://127.0.0.1:{port}/mirror?t={tok}");
+        std::thread::spawn(move || {
+            let _ = system::open_url(&url);
+        });
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn api_mirror_stop(State(state): State<AppState>) -> Response {
+    state.mirror.stop();
+    StatusCode::OK.into_response()
+}
+
+async fn ws_mirror_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_mirror_ws(socket, state))
+}
+
+async fn handle_mirror_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.mirror.subscribe();
+    let mut shutdown = state.shutdown_rx.clone();
+
+    let status_msg = format!("{{\"t\":\"status\",\"active\":{}}}", state.mirror.is_active());
+    if socket.send(Message::Text(status_msg.into())).await.is_err() {
+        return;
+    }
+    if let Some(frame) = state.mirror.latest_frame() {
+        if socket
+            .send(Message::Binary(frame.as_ref().clone().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(MirrorEvent::Frame(frame)) => {
+                        if socket.send(Message::Binary(frame.as_ref().clone().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(MirrorEvent::Stopped) => {
+                        if socket.send(Message::Text("{\"t\":\"status\",\"active\":false}".into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
@@ -445,6 +552,20 @@ enum WsCommand {
         dx: f64,
         #[serde(default)]
         dy: f64,
+    },
+    #[serde(rename = "pen")]
+    Pen {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        p: f32,
+        #[serde(default)]
+        tx: i32,
+        #[serde(default)]
+        ty: i32,
+        s: String,
+        #[serde(default)]
+        b: u8,
     },
     #[serde(rename = "txt")]
     Text { s: String },
@@ -513,6 +634,9 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 }
                                 WsCommand::MouseWheel { dx, dy } => {
                                     input::mouse_wheel(dx.round() as i32, dy.round() as i32);
+                                }
+                                WsCommand::Pen { x, y, p, tx, ty, s, b } => {
+                                    pen::inject_pen(x, y, p, tx, ty, &s, b);
                                 }
                                 WsCommand::Text { s } => {
                                     input::type_text(&s);

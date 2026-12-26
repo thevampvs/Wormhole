@@ -4,6 +4,8 @@ mod audio;
 mod config;
 mod input;
 mod media;
+mod mirror;
+mod pen;
 mod screen;
 mod server;
 mod system;
@@ -23,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use audio::AudioController;
 use media::MediaController;
+use mirror::MirrorState;
 use server::AppState;
 use system::{SharedFiles, ShutdownTimer};
 
@@ -53,6 +56,7 @@ fn main() {
     let media = MediaController::new(Arc::clone(&ws_clients), ws_tx.clone());
     let timer = Arc::new(ShutdownTimer::new());
     let shared_files = Arc::new(SharedFiles::new());
+    let mirror = Arc::new(MirrorState::new());
 
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let hwnd_for_notify = Arc::clone(&hwnd_slot);
@@ -69,6 +73,7 @@ fn main() {
         media: media.clone(),
         timer: Arc::clone(&timer),
         shared_files,
+        mirror,
         ws_clients: Arc::clone(&ws_clients),
         ws_tx: ws_tx.clone(),
         shutdown_rx: shutdown_watch_rx,

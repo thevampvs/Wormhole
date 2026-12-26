@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wormhole — Экран телефона</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #000000;
+      color: #f4f4fa;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    .bar {
+      height: 52px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #090910;
+      border-bottom: 1px solid #1d1d2e;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .brand img {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+    }
+    .right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #141422;
+      border: 1px solid #1d1d2e;
+      color: #9ca3af;
+      font-variant-numeric: tabular-nums;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #f59e0b;
+    }
+    .dot.live {
+      background: #22c55e;
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+    }
+    .dot.off {
+      background: #ef4444;
+    }
+    .btn {
+      background: #141422;
+      border: 1px solid #2b2b44;
+      color: #f4f4fa;
+      border-radius: 10px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover {
+      border-color: #8b5cf6;
+      background: #1e1e33;
+    }
+    .stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      position: relative;
+      background: radial-gradient(circle at 50% 50%, #0d0d16 0%, #000000 100%);
+    }
+    #frameImg {
+      max-height: calc(100vh - 72px);
+      max-width: 100%;
+      border-radius: 14px;
+      box-shadow: 0 12px 48px rgba(0, 0, 0, 0.85), 0 0 0 1px #1e1e30;
+      object-fit: contain;
+      display: none;
+    }
+    .empty {
+      text-align: center;
+      color: #7c7c96;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .empty strong {
+      color: #c4b5fd;
+    }
+  </style>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <img src="/icons/icon-192.png" alt="Wormhole">
+      <span>Экран телефона</span>
+    </div>
+    <div class="right">
+      <div class="pill">
+        <span class="dot" id="dot"></span>
+        <span id="status">Ожидание…</span>
+      </div>
+      <button class="btn" id="saveBtn">Сохранить кадр</button>
+      <button class="btn" id="fsBtn">На весь экран</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <img id="frameImg" alt="Экран телефона">
+    <div class="empty" id="empty">
+      Нажмите <strong>«Экран на ПК»</strong> в приложении Wormhole на телефоне.<br>
+      Трансляция идёт напрямую по локальному Wi-Fi.
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const token = params.get('t') || '';
+      const dot = document.getElementById('dot');
+      const statusEl = document.getElementById('status');
+      const img = document.getElementById('frameImg');
+      const empty = document.getElementById('empty');
+      const stage = document.getElementById('stage');
+
+      let currentUrl = null;
+      let frames = 0;
+      let lastFpsAt = performance.now();
+      let fps = 0;
+      let ws = null;
+
+      function setWaiting(text) {
+        dot.className = 'dot';
+        statusEl.textContent = text;
+        img.style.display = 'none';
+        empty.style.display = 'block';
+      }
+
+      function connect() {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const q = token ? `?t=${encodeURIComponent(token)}` : '';
+        ws = new WebSocket(`${proto}//${location.host}/ws/mirror${q}`);
+        ws.binaryType = 'blob';
+
+        ws.onopen = () => {
+          setWaiting('Ожидание телефона…');
+        };
+
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            try {
+              const m = JSON.parse(ev.data);
+              if (m.t === 'status' && !m.active) {
+                setWaiting('Трансляция остановлена');
+              }
+            } catch {}
+            return;
+          }
+          const url = URL.createObjectURL(ev.data);
+          const prev = currentUrl;
+          currentUrl = url;
+          img.onload = () => {
+            if (prev) URL.revokeObjectURL(prev);
+          };
+          img.src = url;
+          img.style.display = 'block';
+          empty.style.display = 'none';
+
+          frames++;
+          const now = performance.now();
+          if (now - lastFpsAt >= 1000) {
+            fps = Math.round((frames * 1000) / (now - lastFpsAt));
+            frames = 0;
+            lastFpsAt = now;
+          }
+          dot.className = 'dot live';
+          statusEl.textContent = `Трансляция • ${fps} FPS`;
+        };
+
+        ws.onclose = () => {
+          dot.className = 'dot off';
+          statusEl.textContent = 'Переподключение…';
+          setTimeout(connect, 1200);
+        };
+      }
+
+      document.getElementById('saveBtn').addEventListener('click', () => {
+        if (!currentUrl) return;
+        const a = document.createElement('a');
+        a.href = currentUrl;
+        a.download = `wormhole-phone-${Date.now()}.jpg`;
+        a.click();
+      });
+
+      document.getElementById('fsBtn').addEventListener('click', () => {
+        if (!document.fullscreenElement) {
+          stage.requestFullscreen?.();
+        } else {
+          document.exitFullscreen?.();
+        }
+      });
+
+      connect();
+    })();
+  </script>
+</body>
+</html>

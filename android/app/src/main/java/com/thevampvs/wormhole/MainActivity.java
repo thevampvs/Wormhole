@@ -11,7 +11,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.text.InputType;
@@ -52,6 +54,7 @@ public class MainActivity extends Activity {
     private static final String KEY_TOKEN = "last_token";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_CAMERA = 1002;
+    private static final int REQ_SCREEN_CAST = 1003;
 
     private FrameLayout root;
     private WebView webView;
@@ -125,6 +128,7 @@ public class MainActivity extends Activity {
                 if (!pageFailed) {
                     connectPanel.setVisibility(View.GONE);
                     webView.setVisibility(View.VISIBLE);
+                    notifyCastState(ScreenCastService.isRunning);
                 }
             }
 
@@ -458,6 +462,32 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (requestCode == REQ_SCREEN_CAST) {
+            if (resultCode == RESULT_OK && data != null) {
+                try {
+                    Uri u = Uri.parse(currentUrl);
+                    int port = u.getPort();
+                    String base = u.getScheme() + "://" + u.getHost() + (port > 0 ? ":" + port : "");
+                    Intent svc = new Intent(this, ScreenCastService.class);
+                    svc.setAction(ScreenCastService.ACTION_START);
+                    svc.putExtra(ScreenCastService.EXTRA_RESULT_CODE, resultCode);
+                    svc.putExtra(ScreenCastService.EXTRA_RESULT_DATA, data);
+                    svc.putExtra(ScreenCastService.EXTRA_BASE_URL, base);
+                    svc.putExtra(ScreenCastService.EXTRA_TOKEN, savedToken);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc);
+                    } else {
+                        startService(svc);
+                    }
+                    notifyCastState(true);
+                    Toast.makeText(this, "Трансляция экрана запущена", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) {
+                    Toast.makeText(this, "Ошибка трансляции: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+            return;
+        }
+
         IntentResult scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
         if (scan != null) {
             if (scan.getContents() != null) {
@@ -491,10 +521,42 @@ public class MainActivity extends Activity {
         ));
     }
 
+    private void notifyCastState(boolean active) {
+        if (webView != null) {
+            webView.evaluateJavascript("window.__wormholeCastState && window.__wormholeCastState(" + active + ");", null);
+        }
+    }
+
+    private void toggleScreenCastInternal() {
+        if (ScreenCastService.isRunning) {
+            Intent svc = new Intent(this, ScreenCastService.class);
+            svc.setAction(ScreenCastService.ACTION_STOP);
+            startService(svc);
+            notifyCastState(false);
+            Toast.makeText(this, "Трансляция остановлена", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) {
+                Toast.makeText(this, "Трансляция экрана не поддерживается", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN_CAST);
+        } catch (Throwable t) {
+            Toast.makeText(this, "Ошибка запуска трансляции: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
     private class WormholeBridge {
         @JavascriptInterface
         public void openQrScanner() {
             runOnUiThread(MainActivity.this::launchQrScanner);
+        }
+
+        @JavascriptInterface
+        public void toggleScreenCast() {
+            runOnUiThread(MainActivity.this::toggleScreenCastInternal);
         }
 
         @JavascriptInterface

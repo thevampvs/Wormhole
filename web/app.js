@@ -77,6 +77,21 @@
     send({ t: 'vol_step', d: delta });
   };
 
+  // Phone -> PC wireless screen mirroring toggle (APK only)
+  const castScreenBtn = $('castScreenBtn');
+  window.__wormholeCastState = (active) => {
+    if (!castScreenBtn) return;
+    castScreenBtn.textContent = active ? '⏹ Стоп трансляцию экрана' : 'Экран телефона → ПК';
+    castScreenBtn.classList.toggle('danger', Boolean(active));
+  };
+  if (window.WormholeApp && typeof window.WormholeApp.toggleScreenCast === 'function') {
+    castScreenBtn.classList.remove('hidden');
+    castScreenBtn.addEventListener('click', () => {
+      vibe(14);
+      window.WormholeApp.toggleScreenCast();
+    });
+  }
+
   npCover.addEventListener('error', () => {
     npCover.classList.add('hidden');
     npPlaceholder.classList.remove('hidden');
@@ -556,20 +571,32 @@
     });
   });
 
-  // Multi-touch trackpad with tap-and-hold drag
+  // Multi-touch trackpad with tap-and-hold drag + S Pen hover & palm rejection
   const trackpad = $('trackpad');
+  const penBadge = $('penBadge');
   const activePointers = new Map();
   let gestureStart = 0;
   let maxPointers = 0;
   let movedDist = 0;
   let lastTapTime = 0;
   let isDragging = false;
+  let lastPenTime = 0;
+  let lastPenHover = null;
+  let penBadgeTimer = null;
+  let penBarrelDown = false;
   let lastTwoMid = null;
   let pendingDx = 0;
   let pendingDy = 0;
   let pendingSx = 0;
   let pendingSy = 0;
   let rafId = null;
+
+  function showPenBadge(text) {
+    penBadge.textContent = text;
+    penBadge.classList.remove('hidden');
+    clearTimeout(penBadgeTimer);
+    penBadgeTimer = setTimeout(() => penBadge.classList.add('hidden'), 1400);
+  }
 
   function flushMotion() {
     rafId = null;
@@ -590,7 +617,30 @@
   }
 
   trackpad.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('.sens-group')) return;
+    if (e.target.closest('.sens-group') || e.target.closest('.tablet-launch-btn')) return;
+    if (e.pointerType === 'touch' && performance.now() - lastPenTime < 600) {
+      // Palm rejection while using S Pen
+      return;
+    }
+    if (e.pointerType === 'pen') {
+      lastPenTime = performance.now();
+      const barrel = (e.buttons & 2) !== 0 || (e.buttons & 32) !== 0 || e.button === 2 || e.button === 5;
+      penBarrelDown = barrel;
+      showPenBadge(`✒ S Pen • ${Math.round((e.pressure || 0.5) * 100)}%`);
+      if (barrel) {
+        send({ t: 'mc', b: 'right', a: 'click' });
+        vibe(12);
+        return;
+      }
+      trackpad.setPointerCapture(e.pointerId);
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, isPen: true });
+      gestureStart = performance.now();
+      maxPointers = 1;
+      movedDist = 0;
+      isDragging = true;
+      send({ t: 'mc', b: 'left', a: 'down' });
+      return;
+    }
     trackpad.setPointerCapture(e.pointerId);
     if (activePointers.size === 0) {
       const now = performance.now();
@@ -604,7 +654,7 @@
         vibe(15);
       }
     }
-    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, isPen: false });
     if (activePointers.size > maxPointers) maxPointers = activePointers.size;
     if (activePointers.size === 2) {
       const pts = [...activePointers.values()];
@@ -613,6 +663,24 @@
   });
 
   trackpad.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'pen') {
+      lastPenTime = performance.now();
+      // Air Hover when S Pen floats above S26 Ultra screen
+      if (!activePointers.has(e.pointerId)) {
+        if (lastPenHover) {
+          pendingDx += (e.clientX - lastPenHover.x) * sensitivity;
+          pendingDy += (e.clientY - lastPenHover.y) * sensitivity;
+          scheduleFlush();
+        }
+        lastPenHover = { x: e.clientX, y: e.clientY };
+        showPenBadge('✒ S Pen • Наведение');
+        return;
+      }
+      showPenBadge(`✒ S Pen • ${Math.round((e.pressure || 0) * 100)}%`);
+    } else if (e.pointerType === 'touch' && performance.now() - lastPenTime < 600) {
+      return;
+    }
+
     const prev = activePointers.get(e.pointerId);
     if (!prev) return;
     const dx = e.clientX - prev.x;
@@ -623,7 +691,7 @@
 
     if (activePointers.size === 1 && maxPointers === 1) {
       const speed = Math.hypot(dx, dy);
-      const accel = 1 + Math.min(speed / 18, 1.4);
+      const accel = prev.isPen ? 1 : (1 + Math.min(speed / 18, 1.4));
       pendingDx += dx * sensitivity * accel;
       pendingDy += dy * sensitivity * accel;
       scheduleFlush();
@@ -640,6 +708,14 @@
   });
 
   function endPointer(e) {
+    if (e.pointerType === 'pen') {
+      lastPenTime = performance.now();
+      lastPenHover = null;
+      if (penBarrelDown) {
+        penBarrelDown = false;
+        return;
+      }
+    }
     if (!activePointers.has(e.pointerId)) return;
     activePointers.delete(e.pointerId);
     if (activePointers.size === 0) {
@@ -673,6 +749,123 @@
 
   trackpad.addEventListener('pointerup', endPointer);
   trackpad.addEventListener('pointercancel', endPointer);
+  trackpad.addEventListener('pointerleave', (e) => {
+    if (e.pointerType === 'pen') lastPenHover = null;
+  });
+
+  // Fullscreen S Pen Graphics Tablet Mode (Windows Ink)
+  const tabletOverlay = $('tabletOverlay');
+  const tabletCanvas = $('tabletCanvas');
+  const tabletStatus = $('tabletStatus');
+  const tCtx = tabletCanvas.getContext('2d');
+  let tabletPenDown = false;
+  let lastTabletPt = null;
+  let lastTabletPenTime = 0;
+  let tabletFadeTimer = null;
+
+  function resizeTabletCanvas() {
+    const rect = tabletCanvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    tabletCanvas.width = Math.max(1, Math.round(rect.width * dpr));
+    tabletCanvas.height = Math.max(1, Math.round(rect.height * dpr));
+    tCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function scheduleTabletClear() {
+    clearTimeout(tabletFadeTimer);
+    tabletFadeTimer = setTimeout(() => {
+      const rect = tabletCanvas.getBoundingClientRect();
+      tCtx.clearRect(0, 0, rect.width, rect.height);
+    }, 900);
+  }
+
+  function sendPenFromEvent(e, state) {
+    const rect = tabletCanvas.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const pressure = e.pointerType === 'pen' ? (e.pressure || 0) : (state === 'down' || state === 'move' ? 0.65 : 0);
+    const tx = Math.round(e.tiltX || 0);
+    const ty = Math.round(e.tiltY || 0);
+    let b = 0;
+    if ((e.buttons & 2) !== 0 || e.button === 2) b |= 1; // barrel / side button
+    if ((e.buttons & 32) !== 0 || e.button === 5) b |= 2; // eraser
+    send({ t: 'pen', x: nx, y: ny, p: pressure, tx, ty, s: state, b });
+
+    const label = state === 'hover'
+      ? `✒ ${Math.round(pressure * 100)}% • Наведение`
+      : (state === 'down' || state === 'move'
+        ? `✒ ${Math.round(pressure * 100)}% • Наклон ${tx}°,${ty}°`
+        : '✒ S Pen • Готов');
+    tabletStatus.textContent = label;
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top, pressure };
+  }
+
+  $('openTabletBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    vibe(12);
+    tabletOverlay.classList.remove('hidden');
+    requestAnimationFrame(resizeTabletCanvas);
+  });
+  $('closeTabletBtn').addEventListener('click', () => {
+    tabletOverlay.classList.add('hidden');
+    tabletPenDown = false;
+    lastTabletPt = null;
+    send({ t: 'pen', x: 0.5, y: 0.5, p: 0, tx: 0, ty: 0, s: 'leave', b: 0 });
+  });
+  $('tabletRmbBtn').addEventListener('click', () => {
+    vibe(10);
+    send({ t: 'mc', b: 'right', a: 'click' });
+  });
+  window.addEventListener('resize', () => {
+    if (!tabletOverlay.classList.contains('hidden')) resizeTabletCanvas();
+  });
+
+  tabletCanvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch' && performance.now() - lastTabletPenTime < 600) return;
+    if (e.pointerType === 'pen') lastTabletPenTime = performance.now();
+    tabletCanvas.setPointerCapture(e.pointerId);
+    tabletPenDown = true;
+    const pt = sendPenFromEvent(e, 'down');
+    lastTabletPt = pt;
+    clearTimeout(tabletFadeTimer);
+  });
+
+  tabletCanvas.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch' && performance.now() - lastTabletPenTime < 600) return;
+    if (e.pointerType === 'pen') lastTabletPenTime = performance.now();
+    if (!tabletPenDown) {
+      if (e.pointerType === 'pen') sendPenFromEvent(e, 'hover');
+      return;
+    }
+    const pt = sendPenFromEvent(e, 'move');
+    if (lastTabletPt) {
+      tCtx.beginPath();
+      tCtx.moveTo(lastTabletPt.x, lastTabletPt.y);
+      tCtx.lineTo(pt.x, pt.y);
+      tCtx.strokeStyle = 'rgba(139, 92, 246, 0.78)';
+      tCtx.lineCap = 'round';
+      tCtx.lineWidth = Math.max(1.5, pt.pressure * 8);
+      tCtx.stroke();
+    }
+    lastTabletPt = pt;
+  });
+
+  function endTabletPen(e) {
+    if (e.pointerType === 'touch' && performance.now() - lastTabletPenTime < 600) return;
+    if (!tabletPenDown) return;
+    tabletPenDown = false;
+    lastTabletPt = null;
+    sendPenFromEvent(e, 'up');
+    scheduleTabletClear();
+  }
+
+  tabletCanvas.addEventListener('pointerup', endTabletPen);
+  tabletCanvas.addEventListener('pointercancel', endTabletPen);
+  tabletCanvas.addEventListener('pointerleave', (e) => {
+    if (e.pointerType === 'pen' && !tabletPenDown) {
+      sendPenFromEvent(e, 'leave');
+    }
+  });
 
   $('lmbBtn').addEventListener('click', () => { vibe(10); send({ t: 'mc', b: 'left', a: 'click' }); });
   $('mmbBtn').addEventListener('click', () => { vibe(10); send({ t: 'mc', b: 'middle', a: 'click' }); });

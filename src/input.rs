@@ -1,11 +1,11 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4,
-    VK_HOME, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
-    VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 fn send_inputs(inputs: &[INPUT]) {
@@ -53,6 +53,12 @@ pub fn mouse_move(dx: i32, dy: i32) {
         return;
     }
     send_inputs(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)]);
+}
+
+pub fn mouse_move_abs(nx: f64, ny: f64) {
+    let x = (nx.clamp(0.0, 1.0) * 65535.0).round() as i32;
+    let y = (ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
+    send_inputs(&[mouse_input(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)]);
 }
 
 pub fn mouse_click(button: &str, action: &str) {
@@ -176,6 +182,7 @@ pub fn press_hotkey(combo: &str) {
         "ctrl_v" => send_combo(&[VK_CONTROL], VIRTUAL_KEY(b'V' as u16)),
         "ctrl_a" => send_combo(&[VK_CONTROL], VIRTUAL_KEY(b'A' as u16)),
         "ctrl_z" => send_combo(&[VK_CONTROL], VIRTUAL_KEY(b'Z' as u16)),
+        "ctrl_y" => send_combo(&[VK_CONTROL], VIRTUAL_KEY(b'Y' as u16)),
         "ctrl_w" => send_combo(&[VK_CONTROL], VIRTUAL_KEY(b'W' as u16)),
         "alt_f4" => send_combo(&[VK_MENU], VK_F4),
         _ => {}
